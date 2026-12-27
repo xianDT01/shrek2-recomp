@@ -2972,10 +2972,10 @@ index f5fbe70..6753841 100644
              setRegU32(ctx, 4, 0u);
 diff --git a/ps2xTest/src/ps2_host_features_tests.cpp b/ps2xTest/src/ps2_host_features_tests.cpp
 new file mode 100644
-index 0000000..487d46c
+index 0000000..8af4f2e
 --- /dev/null
 +++ b/ps2xTest/src/ps2_host_features_tests.cpp
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,523 @@
 +#include "MiniTest.h"
 +#include "runtime/gs/gs_cpu_backend.h"
 +#include "runtime/gs/gs_hd_renderer.h"
@@ -3271,6 +3271,54 @@ index 0000000..487d46c
 +            t.IsTrue(recorder.alone(), "and what was written after drawing");
 +            recorder.reads(0u, 8u, GS_PSM_CT32, 64u, 0u, 64u, 32u);
 +            t.IsTrue(!recorder.alone() && !picture(), "reading the picture brings the CPU back");
++            recorder.configure({});
++            while (auto packet = hdQueue().pop())
++                hdQueue().recycle(std::move(packet));
++        });
++
++        tc.Run("a flat picture has one depth on the card, as the GS cuts the fractions", [](TestCase &t)
++        {
++            std::vector<uint8_t> vram(4u << 20u, 0u);
++            HdRecorder recorder([] {}, [](const GSDrawState &, uint32_t *) {});
++            recorder.configure({1u, 0u, false, false});
++            GSPrimitiveBatch corner{};
++            corner.vertexCount = 3u;
++            corner.state.prim.type = GS_PRIM_TRIANGLE;
++            corner.state.context.frame = {0u, 8u, GS_PSM_CT32, 0u};
++            corner.state.context.scissor = {0u, 511u, 0u, 447u};
++            corner.state.context.zbuf.zbp = 192u;
++            corner.state.context.zbuf.psm = GS_PSM_Z32;
++            corner.state.context.test = 1ull << 16u | 2ull << 17u; // depth has to be the same or nearer
++            corner.vertices[1].x = 512.0f;
++            corner.vertices[2].y = 448.0f;
++            const GSFrameReg source{0u, 8u, GS_PSM_CT32, 0u};
++            const auto depths = [&](double a, double b, double c)
++            {
++                corner.vertices[0].z = a;
++                corner.vertices[1].z = b;
++                corner.vertices[2].z = c;
++                recorder.fullPicture(source, 128u, 512u, 448u, {128u, 128u, 128u}, vram.data());
++                (void)recorder.draw(corner, vram.data(), 1u);
++                recorder.endPicture(true, 128u, 8u);
++                std::vector<float> found;
++                while (auto packet = hdQueue().pop())
++                {
++                    if (packet->vertices.size() >= 3u)
++                    {
++                        found.clear();
++                        for (size_t i = packet->vertices.size() - 3u; i < packet->vertices.size(); ++i)
++                            found.push_back(packet->vertices[i].z);
++                    }
++                    hdQueue().recycle(std::move(packet));
++                }
++                return found;
++            };
++            constexpr double base = 55.0;
++            const std::vector<float> level = depths(base, base, base);
++            t.IsTrue(level.size() == 3u && level[0] > 0.0f, "drawn");
++            t.IsTrue(depths(base, base + 1.0, base + 1.0) == level, "less than one step from side to side is flat");
++            const std::vector<float> slope = depths(base, base * 2.0, base * 3.0);
++            t.IsTrue(slope.size() == 3u && slope[0] < slope[1] && slope[1] < slope[2], "a real slope stays");
 +            recorder.configure({});
 +            while (auto packet = hdQueue().pop())
 +                hdQueue().recycle(std::move(packet));

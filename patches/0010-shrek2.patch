@@ -2147,10 +2147,10 @@ index 0000000..3ed7192
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
 new file mode 100644
-index 0000000..adb604e
+index 0000000..83daa4b
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
-@@ -0,0 +1,1295 @@
+@@ -0,0 +1,1300 @@
 +#include "runtime/gs/gs_hd_renderer.h"
 +
 +#include "runtime/gs/gs_texture_page_cache.h"
@@ -3227,6 +3227,11 @@ index 0000000..adb604e
 +        case GS_PRIM_TRIFAN:
 +            for (size_t i = 0; i < 3u; ++i)
 +                packet.vertices.push_back(convert(batch.vertices[i], state.prim.iip ? batch.vertices[i] : batch.vertices[2]));
++            // The GS cuts depths to whole numbers. Flat pictures laid one on another differ by less than that from side
++            // to side, and with its fractions the card would put part of the upper one behind.
++            if (const auto [low, high] = std::minmax({batch.vertices[0].z, batch.vertices[1].z, batch.vertices[2].z}); low != high && high - low <= 1.0)
++                for (size_t i = before; i < packet.vertices.size(); ++i)
++                    packet.vertices[i].z = static_cast<float>(std::clamp(std::floor(low) * m_depthScale, 0.0, 1.0));
 +            break;
 +        case GS_PRIM_SPRITE:
 +        {

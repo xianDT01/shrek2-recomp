@@ -29,11 +29,12 @@
 - **16:9:** el ancho de la cámara está en `0x379948` (1,0 normal; 0,75 ancho). El marcador tiene el suyo en `0x360AB4`, y su letra en `+0x10` de la fuente a la que apunta `0x367A18`.
 - **FPS:** Gráficos ofrece Original, 30 y 60. En los ajustes, `fps=` admite además 120, 140 y -1 (ilimitado), solo a mano. La velocidad del juego no cambia: `endScene`, en `game_override_shrek2.cpp`, ajusta el paso de tiempo (`0x387280`).
 - **Golpe de Asno:** `ShockWaveFX` copia la pantalla a otra textura a mitad del dibujo y la pinta deformada. El motor tomaba esa copia por la imagen final; si la televisión pedía imagen en ese momento, el dibujo volvía al procesador, a la resolución original y a menos de la mitad de velocidad. Ahora `TrackFullFrame` no cambia de imagen por una copia que no va a una zona que la televisión muestre. Lo vigila la prueba «a copy of the screen made halfway through a picture…».
+- **Dibujos planos superpuestos:** la GS corta la profundidad a enteros y la tarjeta la compara con decimales, y un cartel sobre un fondo podía salir cortado. Los triángulos con un paso de profundidad o menos entre vértices llevan ahora una sola. Arreglo traído del port de MotoGP 3; en Shrek 2 no se había visto el fallo.
 - **Personajes:** R1 y L1 cambian entre Shrek, Fiona, Asno y Galletita; triángulo usa el poder. El bastón se lanza con salto y cuadrado.
 - **Fotos de los ajustes:** se leen de `MENU.PAK`, de la copia del jugador. En el repositorio no hay ninguna imagen.
 
 ## Pruebas
-- `ps2x_tests`: 588 de 588. IOP: 5 de 5 programas.
+- `ps2x_tests`: 589 de 589. IOP: 5 de 5 programas.
 - `gs_cache`: 43 de 45. Las dos que fallan (`alias_lanes`, `physical_tag_aliases`) ya fallaban antes de estos cambios.
 
 ## Pendiente
