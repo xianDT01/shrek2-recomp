@@ -1,0 +1,671 @@
+diff --git a/ps2xRuntime/include/ps2_debug_panel.h b/ps2xRuntime/include/ps2_debug_panel.h
+index b9933d5..40807d7 100644
+--- a/ps2xRuntime/include/ps2_debug_panel.h
++++ b/ps2xRuntime/include/ps2_debug_panel.h
+@@ -1,6 +1,8 @@
+ #ifndef PS2_DEBUG_PANEL_H
+ #define PS2_DEBUG_PANEL_H
+ 
++#include <cstdlib>
++
+ class PS2Runtime;
+ 
+ class PS2DebugPanel
+@@ -16,7 +18,7 @@ public:
+ 
+ private:
+     bool m_initialized = false;
+-    bool m_visible = true;
++    bool m_visible = std::getenv("PS2X_DEBUG_PANEL") != nullptr; // F1 toggles it
+     bool m_showRegisters = true;
+     unsigned int m_memoryAddress = 0x00100000u;
+     unsigned int m_memoryBytes = 0x100u;
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index e60e0ba..5080af1 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,4 +1,8 @@
+ #include "ps2_runtime.h"
++#include "runtime/ps2_game_menu_row.h"
++#include "runtime/ps2_host_settings.h"
++#include "runtime/ps2_picture.h"
++#include "runtime/ps2_overlays.h"
+ #include "ps2_log.h"
+ #include "ps2_stubs.h"
+ #include "ps2_syscalls.h"
+@@ -6,6 +10,7 @@
+ #include "ps2_runtime_macros.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
++#include "runtime/gs/gs_hd_renderer.h"
+ #include "runtime/ee_scheduler.h"
+ #include "ThreadNaming.h"
+ #include "Kernel/Stubs/Audio.h"
+@@ -94,7 +99,11 @@ namespace
+     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
+     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
+     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
+-    constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
++    // Used until crt0 says where the main thread stack is.
++    constexpr uint32_t kGuestHeapDefaultCeiling = 0x01F00000u;
++    // Free part of the BIOS kernel area; the runtime's fixed pools sit below it (see Syscalls/Helpers/State.h).
++    constexpr uint32_t kAsyncCallbackStackFloor = 0x000B4000u;
++    constexpr uint32_t kAsyncCallbackStackCeiling = 0x00100000u;
+ 
+     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
+     constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
+@@ -166,6 +175,97 @@ namespace
+         }
+     }
+ 
++    // PS2X_CALL_TRACE=<file>: last guest calls with the registers that must survive them,
++    // written when a branch target is missing.
++    struct CallTraceEntry
++    {
++        uint32_t source, target, kind, sp, s0, s1, s2, ra;
++    };
++    constexpr size_t kCallTraceSize = 4096u;
++    std::array<CallTraceEntry, kCallTraceSize> g_callTrace;
++    size_t g_callTraceNext = 0u;
++    const char *callTracePath()
++    {
++        static const char *path = std::getenv("PS2X_CALL_TRACE");
++        return path;
++    }
++
++    void pushCallTrace(const R5900Context *ctx, uint32_t source, uint32_t target, uint32_t kind)
++    {
++        g_callTrace[g_callTraceNext++ % kCallTraceSize] = {source, target, kind,
++                                                           getRegU32(ctx, 29), getRegU32(ctx, 16), getRegU32(ctx, 17),
++                                                           getRegU32(ctx, 18), getRegU32(ctx, 31)};
++    }
++
++    void writeCallTrace()
++    {
++        std::ofstream out(callTracePath());
++        const size_t count = std::min(g_callTraceNext, kCallTraceSize);
++        for (size_t i = g_callTraceNext - count; i < g_callTraceNext; ++i)
++        {
++            const CallTraceEntry &e = g_callTrace[i % kCallTraceSize];
++            out << std::dec << e.kind << std::hex << " " << e.source << " -> " << e.target << " sp=" << e.sp
++                << " s0=" << e.s0 << " s1=" << e.s1 << " s2=" << e.s2 << " ra=" << e.ra << "\n";
++        }
++    }
++
++    // PS2X_CALL_FRAME=<file>,<vsync>: every guest call and return of two video frames, for scripts/call-tree.ps1.
++    void traceFrameCall(const R5900Context *ctx, const GSRegisters &gs, uint32_t target, bool back)
++    {
++        static const std::string spec = std::getenv("PS2X_CALL_FRAME") ? std::getenv("PS2X_CALL_FRAME") : "";
++        static const size_t comma = spec.rfind(',');
++        static int state = comma == std::string::npos ? 2 : 0; // 0 waiting, 1 writing, 2 done
++        if (state == 2)
++            return;
++        static const uint64_t from = std::strtoull(spec.c_str() + comma + 1, nullptr, 10);
++        const uint64_t tick = gs.vsyncTick.load(std::memory_order_relaxed);
++        if (tick < from)
++            return;
++        static std::ofstream out;
++        if (state == 0)
++        {
++            state = 1;
++            out.open(spec.substr(0, comma));
++            out << std::hex;
++        }
++        if (tick > from + 4u)
++        {
++            state = 2;
++            out.close();
++            return;
++        }
++        if (back)
++            out << "R " << getRegU32(ctx, 29) << ' ' << getRegU32(ctx, 2) << ' ' << ctx->f[0] << '\n';
++        else
++            out << "C " << target << ' ' << getRegU32(ctx, 29) << ' ' << getRegU32(ctx, 4) << ' ' << getRegU32(ctx, 5)
++                << ' ' << getRegU32(ctx, 6) << '\n';
++    }
++    // PS2X_CALL_LOG=<file or ->,<hex address>,...: every call to those functions, with its arguments and its result.
++    void logChosenCall(const R5900Context *ctx, const GSRegisters &gs, uint32_t target, uint32_t source, bool back)
++    {
++        static std::ofstream file;
++        static const std::vector<uint32_t> chosen = []
++        {
++            std::vector<uint32_t> list;
++            const char *spec = std::getenv("PS2X_CALL_LOG");
++            std::istringstream in(spec ? spec : "");
++            std::string part;
++            if (std::getline(in, part, ',') && part != "-")
++                file.open(part);
++            while (std::getline(in, part, ','))
++                list.push_back(static_cast<uint32_t>(std::strtoul(part.c_str(), nullptr, 16)));
++            return list;
++        }();
++        if (chosen.empty() || std::find(chosen.begin(), chosen.end(), target) == chosen.end())
++            return;
++        std::ostream &out = file.is_open() ? file : std::cerr;
++        out << std::dec << gs.vsyncTick.load(std::memory_order_relaxed) << std::hex << (back ? " R " : " C ") << target;
++        if (back)
++            out << " = " << getRegU32(ctx, 2);
++        else
++            out << " from " << source << " (" << getRegU32(ctx, 4) << ", " << getRegU32(ctx, 5) << ", " << getRegU32(ctx, 6) << ", " << getRegU32(ctx, 7) << ")";
++        out << std::endl;
++    }
+     std::string formatDispatchHistory()
+     {
+         const DispatchHistory &h = g_dispatchHistory;
+@@ -579,11 +679,11 @@ PS2Runtime::PS2Runtime()
+     m_guestHeapBlocks.clear();
+     m_guestHeapBase = kGuestHeapDefaultBase;
+     m_guestHeapEnd = kGuestHeapDefaultBase;
+-    m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
++    m_guestHeapCeiling = kGuestHeapDefaultCeiling;
++    m_guestHeapLimit = m_guestHeapCeiling;
+     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
+     m_guestHeapConfigured = false;
+-    m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+-    m_asyncCallbackStackTop = PS2_RAM_SIZE;
++    m_asyncCallbackStackTop = kAsyncCallbackStackCeiling;
+ }
+ 
+ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
+@@ -694,6 +794,11 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
+     m_iopSubsystem->runEeCycles(eeCycles);
+ }
+ 
++uint64_t PS2Runtime::takeIopRpcEeCycles() noexcept
++{
++    return m_iopSubsystem->takeRpcEeCycles();
++}
++
+ void PS2Runtime::resetIop()
+ {
+     m_iopSubsystem->reset();
+@@ -815,12 +920,13 @@ bool PS2Runtime::initialize(const char *title)
+ #if defined(PLATFORM_VITA)
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+ #else
+-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
++        SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_ALWAYS_RUN);
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
++        SetExitKey(KEY_NULL); // Escape opens the settings
+         InitAudioDevice();
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
+-        SetTargetFPS(60);
++        SetTargetFPS(0);
+         if (m_debugUiInitCallback)
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -1046,7 +1152,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+         std::lock_guard<std::mutex> lock(m_guestHeapMutex);
+         if (!m_guestHeapConfigured)
+         {
+-            const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
++            const uint32_t hardLimit = m_guestHeapCeiling;
+             m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
+             m_guestHeapBase = m_guestHeapSuggestedBase;
+             m_guestHeapEnd = m_guestHeapSuggestedBase;
+@@ -1055,9 +1161,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+     }
+     {
+         std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+-        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+-        m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
+-        m_asyncCallbackStackTop = PS2_RAM_SIZE;
++        m_asyncCallbackStackTop = kAsyncCallbackStackCeiling;
+     }
+ 
+     LoadedModule module;
+@@ -1097,6 +1201,13 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+     return true;
+ }
+ 
++// PS2X_MC_DIR: another folder for the memory card, so that automated runs do not touch the saved games.
++static std::filesystem::path memoryCardRoot(const std::filesystem::path &elfDirectory)
++{
++    const char *other = std::getenv("PS2X_MC_DIR");
++    return other && *other ? std::filesystem::path(other) : elfDirectory / "mc0";
++}
++
+ const PS2Runtime::IoPaths &PS2Runtime::getIoPaths()
+ {
+     return runtimeIoPaths();
+@@ -1127,7 +1238,7 @@ void PS2Runtime::setIoPaths(const IoPaths &paths)
+     }
+     if (normalized.mcRoot.empty())
+     {
+-        normalized.mcRoot = normalized.elfDirectory / "mc0";
++        normalized.mcRoot = memoryCardRoot(normalized.elfDirectory);
+     }
+ 
+     runtimeIoPaths() = normalized;
+@@ -1146,7 +1257,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+     {
+         paths.hostRoot = paths.elfDirectory;
+         paths.cdRoot = paths.elfDirectory;
+-        paths.mcRoot = paths.elfDirectory / "mc0";
++        paths.mcRoot = memoryCardRoot(paths.elfDirectory);
+     }
+ 
+     setIoPaths(paths);
+@@ -1196,7 +1307,9 @@ bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
+ bool PS2Runtime::hasFunction(uint32_t address) const
+ {
+     uint32_t slot = 0u;
+-    return generatedFunctionTableSlot(address, slot) && g_ps2RecompiledFunctionTable[slot] != nullptr;
++    if (generatedFunctionTableSlot(address, slot))
++        return g_ps2RecompiledFunctionTable[slot] != nullptr;
++    return findPs2OverlayFunction(const_cast<PS2Memory &>(m_memory).getRDRAM(), address) != nullptr;
+ }
+ 
+ const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
+@@ -1231,6 +1344,10 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
+             return fn;
+         }
+     }
++    else if (RecompiledFunction fn = findPs2OverlayFunction(m_memory.getRDRAM(), address))
++    {
++        return fn;
++    }
+ 
+     std::cerr << "Error: No exact recompiled function for guest PC 0x" << std::hex << address
+               << " tableBase=0x" << g_ps2RecompiledFunctionTableBase
+@@ -1425,6 +1542,11 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+         ctx->pc = targetPc;
+     }
+ 
++    if (callTracePath())
++    {
++        writeCallTrace();
++    }
++
+     if (policy == MissingFunctionPolicy::Stop)
+     {
+         requestStop();
+@@ -1441,17 +1563,28 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+ {
+     ctx->pc = targetPc;
+     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
++    if (callTracePath())
++    {
++        pushCallTrace(ctx, sourcePc, targetPc, static_cast<uint32_t>(kind));
++    }
++    if (isCall)
++    {
++        traceFrameCall(ctx, m_memory.gs(), targetPc, false);
++        logChosenCall(ctx, m_memory.gs(), targetPc, sourcePc, false);
++    }
+ 
+     // Every inter-function transfer is also a deterministic EE safe point.
+     // Backward edges inside generated functions use eeCheckpointDue(), while
+     // this charge bounds straight-line call chains that have no local loop.
+     if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
+     {
++        m_guestUnwinding = true;
+         return false;
+     }
+ 
+     if (!isCall)
+     {
++        m_guestUnwinding = true;
+         if (!hasFunction(targetPc))
+         {
+             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+@@ -1485,7 +1618,24 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
+ 
+     RecompiledFunction targetFn = lookupFunction(targetPc);
+     const uint32_t entryPc = ctx->pc;
++    m_guestUnwinding = false;
+     targetFn(rdram, ctx, this);
++    if (m_eeScheduler && m_eeScheduler->tailTransferPending())
++    {
++        return false;
++    }
++    // The program counter alone cannot tell: a recursive call that was interrupted leaves it at the entry of
++    // the function, which below means "finished", or at the return address of the outer call.
++    if (m_guestUnwinding)
++    {
++        return false;
++    }
++    if (callTracePath())
++    {
++        pushCallTrace(ctx, sourcePc, ctx->pc, 9u); // 9: back from the call
++    }
++    traceFrameCall(ctx, m_memory.gs(), targetPc, true);
++    logChosenCall(ctx, m_memory.gs(), targetPc, sourcePc, true);
+ 
+     if (isStopRequested() || ctx->pc == 0u)
+     {
+@@ -1516,6 +1666,8 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+ {
+     (void)rdram;
+ 
++    // Only a guard against a program that never ends; cutting a real one short leaves garbage behind.
++    constexpr uint32_t kVu0MaxCycles = 1u << 20;
+     uint8_t *const vu0Code = m_memory.getVU0Code();
+     uint8_t *const vu0Data = m_memory.getVU0Data();
+     const uint32_t startPC = address & ~0x7u;
+@@ -1531,7 +1683,7 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
+     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
+                   vu0Data, PS2_VU0_DATA_SIZE,
+                   m_gs, &m_memory,
+-                  startPC, 0u, ctx->vu0_itop, 4096);
++                  startPC, 0u, ctx->vu0_itop, kVu0MaxCycles);
+     copyVu0StateToContext(m_vu0.state(), ctx);
+ }
+ 
+@@ -1560,6 +1712,11 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
+ 
+     if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
+     {
++        // The generated code goes on after a SYSCALL without checking for a transfer.
++        if (m_eeScheduler)
++        {
++            m_eeScheduler->throwPendingTailTransfer();
++        }
+         return;
+     }
+ 
+@@ -1574,6 +1731,7 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
+ 
+ void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
+ {
++    ps2_syscalls::dispatchPendingIntcHandlers(this);
+     for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
+     {
+         ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
+@@ -1711,13 +1869,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+     {
+         normalized &= PS2_RAM_MASK;
+     }
+-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
++    const uint32_t hardLimit = m_guestHeapCeiling;
+     return std::min(normalized, hardLimit);
+ }
+ 
+ uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
+ {
+-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
++    const uint32_t hardLimit = m_guestHeapCeiling;
+     if (guestLimit == 0u || guestLimit > hardLimit)
+     {
+         return hardLimit;
+@@ -1909,7 +2067,23 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
+ {
+     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
+     ensureGuestHeapInitializedLocked();
+-    return allocateGuestBlockLocked(size, alignment);
++    const uint32_t result = allocateGuestBlockLocked(size, alignment);
++    if (result == 0u && size != 0u)
++    {
++        uint32_t freeBytes = 0u;
++        uint32_t largest = 0u;
++        for (const GuestHeapBlock &block : m_guestHeapBlocks)
++        {
++            if (block.free)
++            {
++                freeBytes += block.size;
++                largest = std::max(largest, block.size);
++            }
++        }
++        std::cerr << "[runtime] game heap: no room for 0x" << std::hex << size << " bytes (free 0x" << freeBytes
++                  << ", largest block 0x" << largest << ", limit 0x" << m_guestHeapLimit << ")" << std::dec << std::endl;
++    }
++    return result;
+ }
+ 
+ uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
+@@ -2078,47 +2252,39 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
+         return 0u;
+     }
+ 
+-    std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+-    uint32_t top = m_asyncCallbackStackTop;
+-    if (top > PS2_RAM_SIZE)
+     {
+-        top = PS2_RAM_SIZE;
+-    }
+-    top &= ~(kGuestHeapDefaultAlignment - 1u);
+-
+-    if (top <= allocSize)
+-    {
+-        return 0u;
+-    }
+-
+-    uint32_t base = top - allocSize;
+-    base &= ~(normalizedAlignment - 1u);
+-    if (base < m_asyncCallbackStackFloor || base >= top)
+-    {
+-        return 0u;
++        std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
++        const uint32_t top = m_asyncCallbackStackTop;
++        if (allocSize <= top - kAsyncCallbackStackFloor)
++        {
++            const uint32_t base = (top - allocSize) & ~(normalizedAlignment - 1u);
++            if (base >= kAsyncCallbackStackFloor)
++            {
++                m_asyncCallbackStackTop = base;
++                return top - 0x10u;
++            }
++        }
+     }
+ 
+-    m_asyncCallbackStackTop = base;
+-    return top - 0x10u;
++    const uint32_t heapBase = guestMalloc(allocSize, normalizedAlignment);
++    return heapBase != 0u ? heapBase + allocSize - 0x10u : 0u;
+ }
+ 
+-void PS2Runtime::excludeAsyncCallbackStackRange(uint32_t base, uint32_t end)
++void PS2Runtime::setMainStackRange(uint32_t base, uint32_t end)
+ {
+-    std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+-    if (end <= m_asyncCallbackStackFloor || base >= m_asyncCallbackStackTop)
++    if (end != PS2_RAM_SIZE || base <= kGuestHeapDefaultCeiling)
+     {
+         return;
+     }
+-    if (base < m_asyncCallbackStackFloor)
+-    {
+-        std::cerr << "[runtime] stack range 0x" << std::hex << base << "-0x" << end
+-                  << " covers the async callback stack area starting at 0x" << m_asyncCallbackStackFloor
+-                  << std::dec << "; callbacks may corrupt it" << std::endl;
+-        return;
+-    }
+-    m_asyncCallbackStackTop = base & ~(kGuestHeapDefaultAlignment - 1u);
++    std::lock_guard<std::mutex> lock(m_guestHeapMutex);
++    m_guestHeapCeiling = base & ~(kGuestHeapDefaultAlignment - 1u);
+ }
+ 
++uint32_t PS2Runtime::guestHeapCeiling() const
++{
++    std::lock_guard<std::mutex> lock(m_guestHeapMutex);
++    return m_guestHeapCeiling;
++}
+ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
+ {
+     try
+@@ -2317,7 +2483,10 @@ void PS2Runtime::postEeEvent(EeEvent event)
+ 
+ bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
+ {
+-    return m_eeScheduler->checkpointDue(cycles);
++    if (!m_eeScheduler->checkpointDue(cycles))
++        return false;
++    m_guestUnwinding = true;
++    return true;
+ }
+ 
+ [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
+@@ -2445,6 +2614,85 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
+     raiseCop0Exception(ctx, EXCEPTION_INTEGER_OVERFLOW);
+ }
+ 
++namespace
++{
++#if defined(PLATFORM_VITA)
++    void applyHostSettings() {}
++#else
++    // Brings the window, the sound and the pause in line with what the player chose.
++    void applyHostSettings()
++    {
++        ps2x::HostSettings &settings = ps2x::hostSettings();
++        if (IsKeyPressed(KEY_F11) || (IsKeyPressed(KEY_ENTER) && (IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT))))
++        {
++            settings.fullscreen = !settings.fullscreen;
++            ps2x::saveHostSettings();
++        }
++        if (settings.fullscreen != IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
++        {
++            ToggleBorderlessWindowed();
++            if (settings.fullscreen)
++                ClearWindowState(FLAG_WINDOW_TOPMOST); // other windows must be able to come in front
++        }
++        static int s_windowHeight = 0;
++        static bool s_wide = false;
++        const bool wide = settings.aspect == ps2x::Aspect::Wide;
++        if (!settings.fullscreen && (settings.windowHeight != s_windowHeight || wide != s_wide))
++        {
++            s_windowHeight = settings.windowHeight;
++            s_wide = wide;
++            const int height = s_windowHeight > 0 ? s_windowHeight : HOST_WINDOW_HEIGHT;
++            const int monitor = GetCurrentMonitor();
++            SetWindowSize(s_windowHeight > 0 || wide ? ps2x::windowWidth(settings, height) : HOST_WINDOW_WIDTH, height);
++            SetWindowPosition(std::max(0, (GetMonitorWidth(monitor) - GetScreenWidth()) / 2) + static_cast<int>(GetMonitorPosition(monitor).x),
++                              std::max(32, (GetMonitorHeight(monitor) - GetScreenHeight()) / 2) + static_cast<int>(GetMonitorPosition(monitor).y));
++        }
++
++        const bool focused = IsWindowFocused() && !IsWindowMinimized();
++        static bool s_pausedByFocus = false;
++        if (settings.pauseUnfocused && !focused && !ps2x::guestPaused())
++        {
++            s_pausedByFocus = true;
++            ps2x::setGuestPaused(true);
++        }
++        else if (s_pausedByFocus && focused)
++        {
++            s_pausedByFocus = false;
++            ps2x::setGuestPaused(false);
++        }
++
++        static float s_volume = -1.0f;
++        const float volume = settings.muteUnfocused && !focused ? 0.0f : static_cast<float>(settings.volume) / 100.0f;
++        if (volume != s_volume && IsAudioDeviceReady())
++        {
++            s_volume = volume;
++            SetMasterVolume(volume);
++        }
++
++        const bool hideCursor = settings.fullscreen && !ps2x::guestPaused();
++        if (hideCursor != IsCursorHidden())
++            hideCursor ? HideCursor() : ShowCursor();
++    }
++#endif
++
++    // Vertical blanks the game got through in the last second: its full speed is 50 on a PAL disc.
++    void drawSpeed(uint64_t tick)
++    {
++        static uint64_t s_from = 0;
++        static double s_since = 0.0;
++        static int s_shown = 0;
++        const double now = GetTime();
++        if (now - s_since >= 1.0)
++        {
++            s_shown = static_cast<int>(std::lround(static_cast<double>(tick - s_from) / (now - s_since)));
++            s_from = tick;
++            s_since = now;
++        }
++        const int size = std::max(20, GetScreenHeight() / 30);
++        DrawText(TextFormat("%d", s_shown), size / 2 + 2, size / 2 + 2, size, BLACK);
++        DrawText(TextFormat("%d", s_shown), size / 2, size / 2, size, YELLOW);
++    }
++}
+ void PS2Runtime::run()
+ {
+     m_stopRequested.store(false, std::memory_order_relaxed);
+@@ -2539,9 +2787,50 @@ void PS2Runtime::run()
+ 
+             }
+         });
++        // PS2X_TRACE=1 prints once per second where every guest thread is and how much work reached the GS.
++        static const bool s_trace = std::getenv("PS2X_TRACE") != nullptr;
++        static auto s_nextTrace = std::chrono::steady_clock::now();
++        if (s_trace && std::chrono::steady_clock::now() >= s_nextTrace)
++        {
++            s_nextTrace += std::chrono::seconds(1);
++            const GSRegisters &gs = m_memory.gs();
++            const auto snap = m_eeScheduler->snapshot();
++            std::ostringstream line;
++            line << "[trace] pc=" << std::hex << m_debugPc.load(std::memory_order_relaxed)
++                 << " ra=" << m_debugRa.load(std::memory_order_relaxed)
++                 << " pmode=" << gs.pmode << " dispfb1=" << gs.dispfb1 << " dispfb2=" << gs.dispfb2 << std::dec
++                 << " dma=" << m_memory.dmaStartCount() << " gif=" << m_memory.gifCopyCount()
++                 << " vif=" << m_memory.vifWriteCount() << " vsync=" << gs.vsyncTick.load(std::memory_order_relaxed)
++                 << " run=" << snap.runningThreadId;
++            for (const auto &t : snap.threads)
++            {
++                line << " | t" << t.id << " st=" << static_cast<int>(t.status) << " wait=" << static_cast<int>(t.waitReason)
++                     << ':' << t.waitId << " pc=" << std::hex << t.pc << " ra=" << t.ra << std::dec;
++            }
++            std::cerr << line.str() << std::endl;
++        }
++
++        // One host frame per guest vblank, as soon as it happens; a host rate of its own would repeat pictures unevenly.
++        static uint64_t s_shownTick = UINT64_MAX;
++        const auto giveUp = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
++        while (!ps2x::guestPaused() && m_memory.gs().vsyncTick.load(std::memory_order_acquire) == s_shownTick && std::chrono::steady_clock::now() < giveUp &&
++               !isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
++            std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        if (ps2x::guestPaused())
++            std::this_thread::sleep_for(std::chrono::milliseconds(12)); // only the menu moves
++        s_shownTick = m_memory.gs().vsyncTick.load(std::memory_order_acquire);
++
++        const ps2x::HostSettings &settings = ps2x::hostSettings();
++        applyHostSettings();
++        ps2x::updatePads();
++
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+         UploadFrame(frameTex, this, presentWidth, presentHeight);
++        // The same picture with more detail, when the graphics card could draw all of it.
++        static ps2x::HdPlayer s_hdPlayer;
++        ps2x::setHdOptions({static_cast<uint32_t>(settings.detail), static_cast<uint32_t>(settings.anisotropy), settings.replaceTextures, settings.saveTextures});
++        const ps2x::HdPicture detailed = s_hdPlayer.update(ps2x::hostFolder() / "texturas");
+ 
+         BeginDrawing();
+         ClearBackground(BLACK);
+@@ -2549,16 +2838,30 @@ void PS2Runtime::run()
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+         const float screenWidth = static_cast<float>(GetScreenWidth());
+         const float screenHeight = static_cast<float>(GetScreenHeight());
+-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
+-        const float dstWidth = srcWidth * scale;
+-        const float dstHeight = srcHeight * scale;
+-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
++        // Whatever its resolution, the picture fills a 4:3 television, or a 16:9 one when the game draws for it.
++        const bool wide = ps2x::updateGameWidescreen(m_memory.getRDRAM(), settings.aspect == ps2x::Aspect::Wide);
++        const float across = wide ? 16.0f : 4.0f, down = wide ? 9.0f : 3.0f;
++        const float scale = std::min(screenWidth / across, screenHeight / down);
++        const bool stretch = settings.aspect == ps2x::Aspect::Stretch;
++        const float dstWidth = stretch ? screenWidth : across * scale;
++        const float dstHeight = stretch ? screenHeight : down * scale;
++        Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
++        Texture2D shownTex = frameTex;
++        if (detailed.texture != 0u)
++        {
++            const int width = static_cast<int>(detailed.width), height = static_cast<int>(detailed.height);
++            shownTex = Texture2D{detailed.texture, width, height, 2, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++            srcRect = Rectangle{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)};
++        }
+         const Rectangle dstRect{
+             (screenWidth - dstWidth) * 0.5f,
+             (screenHeight - dstHeight) * 0.5f,
+             dstWidth,
+             dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        ps2x::drawPicture(shownTex, srcRect, dstRect, settings);
++        ps2x::drawGameMenuRows(dstRect);
++        if (settings.showFps)
++            drawSpeed(m_memory.gs().vsyncTick.load(std::memory_order_acquire));
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);

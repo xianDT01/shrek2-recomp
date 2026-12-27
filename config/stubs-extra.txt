@@ -1,0 +1,21 @@
+# Correcciones a mano sobre lo que detecta ps2_analyzer (SHREK2.ELF, SLES_523.82).
+#   nombre@0xDIRECCION   conecta esa funcion con la del runtime
+#   -0xDIRECCION         deja el codigo original del juego en esa direccion
+# Como en MotoGP 3: el sonido remoto habla con SDRDRV.IRX, que se ejecuta de verdad, y el bucle original atiende las llamadas del IOP.
+# sceSdRemoteInit
+-0x002DC860
+# sceSdTransToIOP
+-0x002DC908
+# sceSdCallBack
+-0x002DC990
+# sceSdRemote
+-0x002DC9A0
+# sceSifRpcLoop
+-0x002E87A8
+# El juego tiene su propio gestor de memoria (clase Malloc); mezclarlo con el del runtime da punteros basura.
+# malloc
+-0x00287330
+# free
+-0x002873F0
+# calloc
+-0x00287420

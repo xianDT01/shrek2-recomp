@@ -1,0 +1,53 @@
+diff --git a/ps2xRecomp/include/ps2recomp/types.h b/ps2xRecomp/include/ps2recomp/types.h
+index 9bd687d..4e4cc8c 100644
+--- a/ps2xRecomp/include/ps2recomp/types.h
++++ b/ps2xRecomp/include/ps2recomp/types.h
+@@ -5,6 +5,7 @@
+ #include <vector>
+ #include <cstdint>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <map>
+ 
+ namespace ps2recomp
+@@ -187,6 +188,8 @@ namespace ps2recomp
+         std::vector<std::string> skipFunctions;
+         std::unordered_map<uint32_t, std::string> patches;
+         std::vector<std::string> stubImplementations;
++        // Guest addresses that keep the game's own code even when their name matches a runtime stub.
++        std::unordered_set<uint32_t> keepOriginal;
+         std::vector<std::string> entryPointHints;
+         std::unordered_map<uint32_t, uint32_t> mmioByInstructionAddress;
+         std::vector<JumpTable> jumpTables;
+diff --git a/ps2xRecomp/src/lib/config_manager.cpp b/ps2xRecomp/src/lib/config_manager.cpp
+index 97dc2dd..7ce3664 100644
+--- a/ps2xRecomp/src/lib/config_manager.cpp
++++ b/ps2xRecomp/src/lib/config_manager.cpp
+@@ -74,6 +74,11 @@ namespace ps2recomp
+                 config.stubImplementations = toml::find<std::vector<std::string>>(data, "stubs");
+             }
+ 
++            for (const auto &address : toml::find_or<std::vector<std::string>>(general, "keep_original", std::vector<std::string>{}))
++            {
++                config.keepOriginal.insert(static_cast<uint32_t>(std::stoul(address, nullptr, 0)));
++            }
++
+             auto appendEntryPointHints = [&](const toml::value &table, const char *key)
+             {
+                 if (!table.contains(key) || !table.at(key).is_array())
+diff --git a/ps2xRecomp/src/lib/ps2_recompiler.cpp b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+index c22ad95..3e13a68 100644
+--- a/ps2xRecomp/src/lib/ps2_recompiler.cpp
++++ b/ps2xRecomp/src/lib/ps2_recompiler.cpp
+@@ -2316,6 +2316,11 @@ namespace ps2recomp
+ 
+     bool PS2Recompiler::isStubFunction(const Function &function) const
+     {
++        if (m_config.keepOriginal.contains(function.start))
++        {
++            return false;
++        }
++
+         if (m_stubFunctionStarts.contains(function.start))
+         {
+             return true;

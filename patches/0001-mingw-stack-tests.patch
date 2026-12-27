@@ -1,0 +1,33 @@
+diff --git a/ps2xTest/CMakeLists.txt b/ps2xTest/CMakeLists.txt
+index d632faa..4fc5b5a 100644
+--- a/ps2xTest/CMakeLists.txt
++++ b/ps2xTest/CMakeLists.txt
+@@ -39,6 +39,7 @@ add_library(ps2_test_lib STATIC
+     src/ps2_runtime_expansion_tests.cpp
+     src/ps2_float_semantics_tests.cpp
+     src/ps2_audio_stream_tests.cpp
++    src/ps2_host_features_tests.cpp
+ )
+ 
+ target_include_directories(ps2_test_lib PRIVATE
+@@ -61,6 +62,11 @@ target_link_libraries(ps2_test_lib PRIVATE
+     ps2_iop
+ )
+ 
++if(TARGET SDL3::SDL3-static)
++    target_link_libraries(ps2_test_lib PRIVATE SDL3::SDL3-static)
++    target_compile_definitions(ps2_test_lib PRIVATE PS2X_SDL_GAMEPADS=1)
++endif()
++
+ if(UNIX AND NOT APPLE)
+     target_link_libraries(ps2_test_lib PRIVATE ${CMAKE_DL_LIBS})
+ endif()
+@@ -97,7 +103,7 @@ target_link_libraries(ps2x_tests PRIVATE
+ if(MSVC)
+     target_link_options(ps2x_tests PRIVATE "/STACK:8388608")
+ elseif(MINGW)
+-    target_link_options(ps2x_tests PRIVATE "--stack,8388608")
++    target_link_options(ps2x_tests PRIVATE "-Wl,--stack,8388608")
+ endif()
+ 
+ if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)

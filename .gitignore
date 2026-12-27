@@ -1,0 +1,12 @@
+# Lista blanca: se ignora TODO salvo lo indicado aqui.
+# La ISO, los archivos del juego, la BIOS y el C++ generado nunca se suben.
+/*
+!/.gitignore
+!/README.md
+!/Jugar.cmd
+!/PROGRESO.md
+!/scripts/
+!/vu1recomp/
+!/patches/
+!/.gitattributes
+!/config/

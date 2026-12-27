@@ -1,0 +1,3282 @@
+diff --git a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+index 8589e09..bb93f3d 100644
+--- a/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_cdvd.cpp
+@@ -698,8 +698,8 @@ namespace ps2x::iop::detail
+             const size_t byteCount = static_cast<size_t>(byteCount64);
+             std::vector<uint8_t> bytes(byteCount, 0u);
+ 
+-            bool read = false;
+-            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
++            bool read = host.readEeDiscSectors(lsn, sectors, bytes.data());
++            const std::string imagePath = read ? std::string{} : host.hostPath(HostPathKind::CdImage);
+             if (!imagePath.empty())
+             {
+                 if (imageHandle == 0u)
+diff --git a/ps2xIOP/src/emulator/imports/iop_ioman.cpp b/ps2xIOP/src/emulator/imports/iop_ioman.cpp
+index 3eb4119..d9e26dd 100644
+--- a/ps2xIOP/src/emulator/imports/iop_ioman.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_ioman.cpp
+@@ -3,19 +3,99 @@
+ #include "../core/iop_cpu.h"
+ #include "../core/iop_memory.h"
+ #include "../services/iop_rpc.h"
++#include "ps2x/iop/iop_host.h"
+ 
+ #include <algorithm>
++#include <limits>
+ 
+ namespace ps2x::iop::detail
+ {
+-    IopIoman::IopIoman(IopMemory &memory) noexcept
+-        : m_memory(memory)
++    namespace
+     {
++        constexpr uint32_t kFirstDescriptor = 3u; // 0 to 2 are the console
++        constexpr size_t kMaxFiles = 16u;
++        constexpr int32_t kErrorNoEntry = -2;
++        constexpr int32_t kErrorIo = -5;
++        constexpr int32_t kErrorBadDescriptor = -9;
++        constexpr int32_t kErrorInvalid = -22;
++        constexpr int32_t kErrorTooManyFiles = -24;
++        constexpr uint32_t kOpenWrite = 0x0002u;
++    }
++
++    IopIoman::IopIoman(IopHost &host, IopMemory &memory) noexcept
++        : m_host(host), m_memory(memory)
++    {
++    }
++
++    IopIoman::~IopIoman()
++    {
++        reset();
+     }
+ 
+     void IopIoman::reset()
+     {
+         m_devices.clear();
++        for (const File &file : m_files)
++            if (file.handle != 0u)
++                m_host.closeHostFile(file.handle);
++        m_files.clear();
++    }
++
++    IopIoman::File *IopIoman::fileFor(uint32_t descriptor)
++    {
++        const size_t index = static_cast<size_t>(descriptor) - kFirstDescriptor;
++        return descriptor >= kFirstDescriptor && index < m_files.size() && m_files[index].handle != 0u ? &m_files[index] : nullptr;
++    }
++
++    int32_t IopIoman::openFile(uint32_t pathAddress, uint32_t flags)
++    {
++        const std::string path = m_memory.readString(pathAddress, 1024u);
++        const auto fail = [&](int32_t error)
++        {
++            m_host.log(LogLevel::Warning, "[IOP] ioman open failed: \"" + path + "\" flags " + std::to_string(flags) + " error " + std::to_string(error));
++            return error;
++        };
++        // The disc is read-only and saves go through the memory card modules.
++        if (path.empty() || (flags & kOpenWrite) != 0u)
++            return fail(kErrorInvalid);
++
++        auto slot = std::find_if(m_files.begin(), m_files.end(), [](const File &file)
++                                 { return file.handle == 0u; });
++        if (slot == m_files.end() && m_files.size() >= kMaxFiles)
++            return fail(kErrorTooManyFiles);
++
++        const std::string hostPath = m_host.translateGuestPath(path);
++        File file;
++        file.handle = hostPath.empty() ? 0u : m_host.openHostFile(hostPath);
++        if (file.handle == 0u)
++            return fail(kErrorNoEntry);
++        if (!m_host.hostFileSize(file.handle, file.size))
++        {
++            m_host.closeHostFile(file.handle);
++            return fail(kErrorIo);
++        }
++        if (slot == m_files.end())
++            slot = m_files.insert(m_files.end(), file);
++        else
++            *slot = file;
++        return static_cast<int32_t>(kFirstDescriptor + static_cast<uint32_t>(slot - m_files.begin()));
++    }
++
++    int32_t IopIoman::readFile(File &file, uint32_t destination, uint32_t size)
++    {
++        const uint64_t left = file.position < file.size ? file.size - file.position : 0u;
++        const size_t wanted = static_cast<size_t>(std::min<uint64_t>(size, left));
++        if (wanted == 0u)
++            return 0;
++        if (wanted > IopMemory::RamSize || !m_memory.ownsRamRange(destination, wanted))
++            return kErrorInvalid;
++        std::vector<uint8_t> bytes(wanted);
++        size_t bytesRead = 0u;
++        if (!m_host.readHostFile(file.handle, file.position, bytes.data(), wanted, bytesRead) ||
++            !m_memory.writeRam(destination, bytes.data(), bytesRead))
++            return kErrorIo;
++        file.position += bytesRead;
++        return static_cast<int32_t>(bytesRead);
+     }
+ 
+     bool IopIoman::dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor)
+@@ -29,6 +109,47 @@ namespace ps2x::iop::detail
+ 
+         switch (ordinal)
+         {
++        case 4: // open
++            setV0(static_cast<uint32_t>(openFile(a0, cpu.gpr[5])));
++            return true;
++        case 5: // close
++        {
++            File *file = fileFor(a0);
++            if (file)
++            {
++                m_host.closeHostFile(file->handle);
++                *file = {};
++            }
++            setV0(static_cast<uint32_t>(file ? 0 : kErrorBadDescriptor));
++            return true;
++        }
++        case 6: // read
++        {
++            File *file = fileFor(a0);
++            setV0(static_cast<uint32_t>(file ? readFile(*file, cpu.gpr[5], cpu.gpr[6]) : kErrorBadDescriptor));
++            return true;
++        }
++        case 8: // lseek
++        {
++            File *file = fileFor(a0);
++            const int64_t offset = static_cast<int32_t>(cpu.gpr[5]);
++            const uint32_t whence = cpu.gpr[6];
++            if (!file || whence > 2u)
++            {
++                setV0(static_cast<uint32_t>(file ? kErrorInvalid : kErrorBadDescriptor));
++                return true;
++            }
++            const int64_t base = whence == 0u ? 0 : static_cast<int64_t>(whence == 1u ? file->position : file->size);
++            const int64_t position = base + offset;
++            if (position < 0 || position > std::numeric_limits<int32_t>::max())
++            {
++                setV0(static_cast<uint32_t>(kErrorInvalid));
++                return true;
++            }
++            file->position = static_cast<uint64_t>(position);
++            setV0(static_cast<uint32_t>(position));
++            return true;
++        }
+         case 20: // AddDrv
+         {
+             if (a0 == 0u || m_devices.size() >= kMaxDevices)
+diff --git a/ps2xIOP/src/emulator/imports/iop_ioman.h b/ps2xIOP/src/emulator/imports/iop_ioman.h
+index 182f786..f2410a1 100644
+--- a/ps2xIOP/src/emulator/imports/iop_ioman.h
++++ b/ps2xIOP/src/emulator/imports/iop_ioman.h
+@@ -4,6 +4,11 @@
+ #include <string>
+ #include <vector>
+ 
++namespace ps2x::iop
++{
++    class IopHost;
++}
++
+ namespace ps2x::iop::detail
+ {
+     struct IopCpuState;
+@@ -13,7 +18,11 @@ namespace ps2x::iop::detail
+     class IopIoman
+     {
+     public:
+-        explicit IopIoman(IopMemory &memory) noexcept;
++        IopIoman(IopHost &host, IopMemory &memory) noexcept;
++        ~IopIoman();
++
++        IopIoman(const IopIoman &) = delete;
++        IopIoman &operator=(const IopIoman &) = delete;
+ 
+         void reset();
+         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor);
+@@ -26,7 +35,21 @@ namespace ps2x::iop::detail
+             std::string name;
+         };
+ 
++        // A file of the disc or the host folder opened by a module; handle 0 is a free descriptor.
++        struct File
++        {
++            uint64_t handle = 0u;
++            uint64_t size = 0u;
++            uint64_t position = 0u;
++        };
++
++        [[nodiscard]] int32_t openFile(uint32_t pathAddress, uint32_t flags);
++        [[nodiscard]] int32_t readFile(File &file, uint32_t destination, uint32_t size);
++        [[nodiscard]] File *fileFor(uint32_t descriptor);
++
++        IopHost &m_host;
+         IopMemory &m_memory;
+         std::vector<Device> m_devices;
++        std::vector<File> m_files;
+     };
+ }
+diff --git a/ps2xIOP/tests/iop_import_tests.cpp b/ps2xIOP/tests/iop_import_tests.cpp
+index fd743bb..45cd5b4 100644
+--- a/ps2xIOP/tests/iop_import_tests.cpp
++++ b/ps2xIOP/tests/iop_import_tests.cpp
+@@ -5,6 +5,7 @@
+ #include "emulator/imports/iop_cdvd.h"
+ #include "emulator/imports/iop_dmacman.h"
+ #include "emulator/imports/iop_imports.h"
++#include "emulator/imports/iop_ioman.h"
+ #include "emulator/imports/iop_loadcore.h"
+ #include "emulator/imports/iop_stdio.h"
+ #include "emulator/imports/iop_sysclib.h"
+@@ -199,7 +200,13 @@ namespace
+                 return false;
+         }
+         std::tm local{};
++        
++#if defined(_WIN32)
++        localtime_s(&local, &before);
++#else
+         localtime_r(&before, &local);
++#endif
++
+         return expect(clock[0] == 0u, "the clock status byte should report success") &&
+                expect(fromBcd(clock[1]) < 60 && fromBcd(clock[2]) < 60 && fromBcd(clock[3]) < 24,
+                       "time of day should be in range") &&
+@@ -1003,6 +1010,76 @@ namespace
+                expect(cpu.gpr[2] == 6u, "sprintf must return the formatted length");
+     }
+ 
++    // CRI ADX opens the archive with the music through ioman, by its name on the disc.
++    bool testIomanReadsDiscFiles()
++    {
++        class FileHost final : public NullHost
++        {
++        public:
++            uint64_t openHostFile(std::string_view path) override { return path == "cdrom0:\\MUSIC.DAT;1" ? ++opened, 7u : 0u; }
++            bool hostFileSize(uint64_t, uint64_t &size) const override { size = 10u; return true; }
++            bool readHostFile(uint64_t handle, uint64_t offset, void *destination, size_t size, size_t &read) override
++            {
++                std::memcpy(destination, "0123456789" + offset, size);
++                read = size;
++                return handle == 7u;
++            }
++            void closeHostFile(uint64_t) override { ++closed; }
++            int opened = 0, closed = 0;
++        } host;
++        IopMemory memory;
++        IopIoman ioman(host, memory);
++        RecordingExecutor executor;
++        const auto call = [&](uint16_t ordinal, uint32_t a0, uint32_t a1, uint32_t a2)
++        {
++            IopCpuState cpu{};
++            cpu.gpr[4] = a0;
++            cpu.gpr[5] = a1;
++            cpu.gpr[6] = a2;
++            return ioman.dispatchImport(ordinal, cpu, executor) ? static_cast<int32_t>(cpu.gpr[2]) : -999;
++        };
++        const char path[] = "cdrom0:\\MUSIC.DAT;1", missing[] = "cdrom0:\\NONE.DAT;1";
++        (void)memory.writeRam(0x30000u, path, sizeof(path));
++        (void)memory.writeRam(0x30100u, missing, sizeof(missing));
++
++        const uint32_t buffer = memory.allocate(64u);
++        const int32_t file = call(4u, 0x30000u, 1u, 0u);
++        char bytes[8] = {};
++        return expect(file >= 3 && host.opened == 1, "open must return a descriptor above the console's") &&
++               expect(call(4u, 0x30100u, 1u, 0u) == -2, "a missing file must be reported") &&
++               expect(call(4u, 0x30000u, 2u, 0u) < 0, "the disc cannot be written") &&
++               expect(call(8u, static_cast<uint32_t>(file), 0u, 2u) == 10, "seeking to the end must give the size") &&
++               expect(call(8u, static_cast<uint32_t>(file), 7u, 0u) == 7, "seeking must give the new position") &&
++               expect(call(6u, static_cast<uint32_t>(file), buffer, 8u) == 3, "a read must stop at the end of the file") &&
++               expect(memory.readRam(buffer, bytes, 4u) && std::string(bytes) == "789", "a read must start where the seek left it") &&
++               expect(call(6u, static_cast<uint32_t>(file), buffer, 8u) == 0, "and nothing is left after it") &&
++               expect(call(5u, static_cast<uint32_t>(file), 0u, 0u) == 0 && host.closed == 1, "close must release the file") &&
++               expect(call(6u, static_cast<uint32_t>(file), buffer, 8u) == -9, "a closed descriptor must not be readable");
++    }
++
++    // Both processors must see the same sector for the same number, also when the EE's disc layout is made up.
++    bool testCdvdReadsTheSectorsTheEeSees()
++    {
++        class EeDiscHost final : public NullHost
++        {
++        public:
++            bool readEeDiscSectors(uint32_t lsn, uint32_t sectors, void *destination) override
++            {
++                std::memset(destination, 0x5A, static_cast<size_t>(sectors) * 2048u);
++                return lsn == 1338132u;
++            }
++        } host;
++        IopMemory memory;
++        IopKernel kernel(memory);
++        IopCdvd cdvd(host, memory, kernel);
++        const uint32_t buffer = memory.allocate(4096u);
++        IopCpuState cpu{};
++        cpu.gpr[4] = 1338132u;
++        cpu.gpr[5] = 2u;
++        cpu.gpr[6] = buffer;
++        return expect(cdvd.dispatchImport(6u, cpu) && cpu.gpr[2] == 1u, "sceCdRead must accept a sector only the EE knows") &&
++               expect(memory.read32(buffer) == 0x5A5A5A5Au && memory.read32(buffer + 4092u) == 0x5A5A5A5Au, "and give its contents");
++    }
+     // CRI ADX only accepts "spucore=1" when look_ctype_table reports argv[i][8] as a digit; a stub
+     // returning 0 left it streaming on core 0 and starved every voice transfer on that DMA channel.
+     bool testLookCtypeTableClassifiesCharacters()
+@@ -1034,7 +1111,8 @@ int main()
+         !testSpu2AutoDmaCompletesAtPlaybackRate() ||
+         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
+         !testRpcServerKeepsItsThreadPriority() || !testReleaseWaitThreadInterruptsTheWait() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
+-        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
++        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters() ||
++        !testIomanReadsDiscFiles() || !testCdvdReadsTheSectorsTheEeSees())
+         return 1;
+     std::cout << "ps2xIOP import tests passed\n";
+     return 0;
+diff --git a/ps2xRuntime/include/ps2_settings_menu.h b/ps2xRuntime/include/ps2_settings_menu.h
+new file mode 100644
+index 0000000..b55c8b5
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_settings_menu.h
+@@ -0,0 +1,28 @@
++#ifndef PS2_SETTINGS_MENU_H
++#define PS2_SETTINGS_MENU_H
++
++class PS2Runtime;
++
++// The menu the player opens with Escape: picture, sound, controls and leaving the game.
++class PS2SettingsMenu
++{
++public:
++    void initialize(); // after ImGui
++    void draw(PS2Runtime &runtime);
++    bool visible() const { return m_visible; }
++
++private:
++    enum class Page { Main, Picture, Sound, Controls, Keys, Buttons };
++
++    void open(Page page);
++    void close();
++
++    bool m_visible = false;
++    Page m_page = Page::Main;
++    int m_selected = 0;
++    int m_capture = -1; // the PS2 button waiting for a key or a controller button
++    float m_stickRepeat = 0.0f;
++    void *m_font = nullptr;
++};
++
++#endif
+\ No newline at end of file
+diff --git a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
+index 7397a14..7349602 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
++++ b/ps2xRuntime/include/runtime/gs/gs_texture_page_cache.h
+@@ -213,4 +213,9 @@ namespace GSMem
+     // Reads the 2x2 texels of a bilinear sample in the order (u0,v0) (u1,v0) (u0,v1) (u1,v1).
+     using TextureQuadFetchFn = void (*)(TexturePageCache& cache, const uint8_t* data, uint32_t bp, uint32_t bw, uint32_t u0, uint32_t u1,
+                                         uint32_t v0, uint32_t v1, uint32_t* out);
++    // Reads texels (u[i], v) straight from local memory, as TextureFetchFn does when the cache reads pages in place.
++    using TextureRowFetchFn = void (*)(const uint8_t* data, uint32_t bp, uint32_t bw, const int* u, uint32_t v, int count, uint32_t* out);
++    TextureRowFetchFn TextureRowFetcher(uint32_t psm);
++    // Byte of local memory an 8-bit texel is in.
++    uint32_t TexelOffsetT8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
+ }
+diff --git a/ps2xRuntime/include/runtime/ps2_game_menu_row.h b/ps2xRuntime/include/runtime/ps2_game_menu_row.h
+new file mode 100644
+index 0000000..22cfadf
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_game_menu_row.h
+@@ -0,0 +1,24 @@
++#ifndef PS2_GAME_MENU_ROW_H
++#define PS2_GAME_MENU_ROW_H
++
++#include <cstdint>
++
++struct Rectangle;
++
++namespace ps2x
++{
++    // What a game's own screens need from the window thread. Set by that game's override.
++    struct GameScreen
++    {
++        // Applies what the player chose in the game's menu since the last call, and draws over the picture if needed.
++        void (*menuRows)(const Rectangle &picture) = nullptr;
++        // Turns the game's 16:9 drawing on while it is wanted and tells whether it is on.
++        bool (*widescreen)(uint8_t *rdram, bool wanted) = nullptr;
++    };
++    void setGameScreen(const GameScreen &screen);
++
++    void drawGameMenuRows(const Rectangle &picture);
++    bool updateGameWidescreen(uint8_t *rdram, bool wanted);
++}
++
++#endif
+diff --git a/ps2xRuntime/include/runtime/ps2_host_settings.h b/ps2xRuntime/include/runtime/ps2_host_settings.h
+new file mode 100644
+index 0000000..372d9e4
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_host_settings.h
+@@ -0,0 +1,134 @@
++#ifndef PS2_HOST_SETTINGS_H
++#define PS2_HOST_SETTINGS_H
++
++#include <array>
++#include <cstdint>
++#include <filesystem>
++#include <functional>
++#include <string>
++
++// What the player can change from the in-game menu. Kept in a small text file next to the game.
++namespace ps2x
++{
++    // Bit positions of the DualShock 2 button word.
++    enum PadButton
++    {
++        PadSelect, PadL3, PadR3, PadStart, PadUp, PadRight, PadDown, PadLeft,
++        PadL2, PadR2, PadL1, PadR1, PadTriangle, PadCircle, PadCross, PadSquare,
++        PadButtonCount
++    };
++
++    // Wide: the game's own widescreen mode, shown at 16:9.
++    enum class Aspect { Tv43, Stretch, Wide, Count };
++    enum class Filter { Smooth, Sharp, Pixels, Count };
++    // Done by the graphics card on the finished picture.
++    enum class Effect { None, SmoothEdges, SmoothEdgesGlow, Television, Count };
++    // What players 2 to 4 hold: the next free controller, or a part of the keyboard.
++    enum class PadDevice { Controller, KeysIJKL, KeysNumpad, Count };
++    using PadKeys = std::array<std::array<int, 2>, PadButtonCount>;
++    constexpr int kPadPlayers = 4;
++
++    struct HostSettings
++    {
++        bool fullscreen = false;
++        int windowHeight = 0; // 0: the default window
++        Aspect aspect = Aspect::Tv43;
++        Filter filter = Filter::Smooth;
++        Effect effect = Effect::None;
++        int detail = 0;     // the scene drawn by the graphics card at this many times its resolution, 0: as the console
++        int anisotropy = 16; // samples for textures seen at an angle, with more detail
++        bool replaceTextures = true; // with those in the folder texturas, with more detail
++        bool saveTextures = false;   // the game's, to texturas/volcado
++        bool showFps = false;
++        int volume = 100;
++        bool muteUnfocused = false;
++        bool pauseUnfocused = false;
++        bool vibration = true;
++        bool triggersAsPedals = false; // R2 accelerates (cross), L2 brakes (square), both analog
++        float deadZone = 0.15f;
++        bool firstPlayerController = true; // player 1 always has the keyboard, and with this a controller too
++        std::array<PadDevice, kPadPlayers - 1> otherPlayers{};
++        std::array<std::array<int, 2>, PadButtonCount> keys = defaultKeys();
++        std::array<int, PadButtonCount> buttons = defaultButtons();
++
++        static std::array<std::array<int, 2>, PadButtonCount> defaultKeys();
++        static std::array<int, PadButtonCount> defaultButtons();
++        static PadKeys keysOf(PadDevice device);
++    };
++
++    // Written by the window thread; the game thread reads single values, so a change is at worst one read late.
++    HostSettings &hostSettings();
++    void loadHostSettings(const std::filesystem::path &file);
++    void saveHostSettings();
++    // Where the settings and the textures are.
++    std::filesystem::path hostFolder();
++
++    // The sizes the picture can be shown at, up to a monitor `tallest` lines high; the last one is the full screen.
++    void stepResolution(HostSettings &settings, int by, int tallest);
++    std::string resolutionName(const HostSettings &settings);
++    int windowWidth(const HostSettings &settings, int height);
++    void stepDetail(HostSettings &settings, int by);
++    void stepAnisotropy(HostSettings &settings, int by);
++    std::string detailName(const HostSettings &settings);
++    std::string anisotropyName(const HostSettings &settings);
++    const char *settingName(Aspect value);
++    const char *settingName(Filter value);
++    const char *settingName(Effect value);
++    template <typename Enum>
++    void stepSetting(Enum &value, int by)
++    {
++        const int count = static_cast<int>(Enum::Count);
++        value = static_cast<Enum>(((static_cast<int>(value) + by) % count + count) % count);
++    }
++
++    // The game's own menu asks for the port's one, which opens on the next picture.
++    void requestSettingsMenu();
++    bool takeSettingsMenuRequest();
++
++    // While set, the game stops at its next vertical blank and the controllers read as released.
++    void setGuestPaused(bool paused);
++    bool guestPaused();
++
++    // The controllers, 0 to kPadPlayers - 1; one keeps its number until it is unplugged. Buttons and axes have raylib's
++    // numbers. updatePads runs on the window thread once per frame; the rest can be asked from any thread.
++    void updatePads();
++    bool padReady(int pad);
++    bool padButtonDown(int pad, int button);
++    bool padButtonPressed(int pad, int button); // since the previous frame
++    float padAxis(int pad, int axis);           // sticks -1..1, triggers -1 released
++    std::string padName(int pad);
++    // The mapping line for a controller SDL does not know, or nothing when its layout cannot be guessed.
++    std::string guessPadMapping(const std::string &guid, int axes, int buttons, int hats);
++
++    // Motor strengths of a controller (0: the first one connected), 0..1.
++    void setRumble(int controller, float small, float large);
++
++    // What one player has in their hands. Without a controller buttonDown is empty.
++    struct PadSource
++    {
++        std::function<bool(int)> keyDown;
++        std::function<bool(int)> buttonDown;
++        float axes[6] = {0.0f, 0.0f, 0.0f, 0.0f, -1.0f, -1.0f}; // left x/y, right x/y, left/right trigger (-1 released)
++    };
++
++    // Fills a 32-byte DualShock 2 report: buttons (active low) at 2, sticks at 4, pressures at 8.
++    void buildPadReport(const HostSettings &settings, const PadSource &source, uint8_t *data);
++
++    // The second port holds a multitap: player 1 is on port 0 and players 2 to 4 on slots 0 to 2 of port 1.
++    // -1: nobody can be there.
++    int padPlayer(int port, int slot);
++
++    // What serves a player: some keys or none, and which of the connected controllers (-1: none).
++    struct PadRoute
++    {
++        bool keyboard;
++        PadKeys keys;
++        int controller;
++    };
++    PadRoute padRoute(const HostSettings &settings, int player);
++
++    // Player 1 always has a controller, thanks to the keyboard.
++    bool padConnected(int player);
++}
++
++#endif
+diff --git a/ps2xRuntime/include/runtime/ps2_overlays.h b/ps2xRuntime/include/runtime/ps2_overlays.h
+new file mode 100644
+index 0000000..0cea66a
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_overlays.h
+@@ -0,0 +1,37 @@
++#ifndef PS2_OVERLAYS_H
++#define PS2_OVERLAYS_H
++
++#include "ps2_runtime.h"
++
++#include <span>
++
++// Code the game loads from the disc over other code. Several overlays share an address range; the one whose
++// instructions are in memory at the time of a call provides the functions.
++struct PS2OverlayEntry
++{
++    uint32_t address;
++    PS2Runtime::RecompiledFunction function;
++};
++
++struct PS2OverlayProbe
++{
++    uint32_t address;
++    uint32_t word;
++};
++
++struct PS2Overlay
++{
++    const char *name;
++    uint32_t base;
++    uint32_t textSize;
++    uint64_t textHash; // FNV-1a over the instruction words
++    std::span<const PS2OverlayProbe> probes; // words that tell it from the overlays sharing its range
++    std::span<const PS2OverlayEntry> entries;
++};
++
++void registerPs2Overlay(const PS2Overlay &overlay);
++
++// The function at a guest address of the overlay in memory, or null.
++PS2Runtime::RecompiledFunction findPs2OverlayFunction(const uint8_t *rdram, uint32_t address);
++
++#endif
+\ No newline at end of file
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
+index 25cd85d..a4888f3 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.h
+@@ -40,6 +40,8 @@ namespace ps2_stubs
+     };
+ 
+     CdDebugSnapshot getCdDebugSnapshot();
++    // Sectors of a file already located by sceCdSearchFile, for the IOP. False when none covers all of them.
++    bool readFoundCdFile(uint32_t lsn, uint32_t sectors, void *destination);
+     void sceCdRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index b9551a3..d3a805b 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -1,5 +1,6 @@
+ #include "Common.h"
+ #include "Pad.h"
++#include "runtime/ps2_host_settings.h"
+ 
+ namespace ps2_stubs
+ {
+@@ -14,7 +15,8 @@ namespace ps2_stubs
+         constexpr int32_t kPadStateExecCmd = 5;
+         constexpr int32_t kPadStateStable = 6;
+         constexpr size_t kPadPortCount = 2;
+-        constexpr size_t kPadSlotCount = 1;
++        constexpr size_t kPadSlotCount = static_cast<size_t>(ps2x::kPadPlayers - 1); // the multitap on the second port
++        constexpr size_t kPadActuatorCount = 6;
+         // libpad2 (scePad2*) talks to dbcman on the IOP; these handlers serve its sockets from the
+         // same host input as libpad.
+         constexpr int32_t kPad2StateNoLink = 0;
+@@ -50,6 +52,7 @@ namespace ps2_stubs
+             uint8_t ry = kPadAnalogCenter;
+             uint8_t lx = kPadAnalogCenter;
+             uint8_t ly = kPadAnalogCenter;
++            uint8_t pressure[12]{}; // in report order; 0 for a held button means fully pressed
+         };
+ 
+         struct PadPortState
+@@ -68,13 +71,14 @@ namespace ps2_stubs
+             uint8_t lastData[32]{};
+             uint32_t readCount = 0u;
+             uint32_t lastReadDataAddr = 0u;
++            uint8_t actuators[kPadActuatorCount]{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; // motor behind each byte of scePadSetActDirect
+         };
+ 
+         std::mutex g_padOverrideMutex;
+         std::mutex g_padStateMutex;
+         bool g_padOverrideEnabled = false;
+         PadInputState g_padOverrideState{};
+-        PadPortState g_padPorts[kPadPortCount]{};
++        PadPortState g_padPorts[kPadPortCount][kPadSlotCount]{};
+ 
+         struct Pad2Socket
+         {
+@@ -104,7 +108,7 @@ namespace ps2_stubs
+         {
+             for (int i = 0; i < 4; ++i)
+             {
+-                if (IsGamepadAvailable(i))
++                if (ps2x::padReady(i))
+                 {
+                     return i;
+                 }
+@@ -129,31 +133,31 @@ namespace ps2_stubs
+             // D-Pad -> LEFT_FACE_*, Cross/Circle/Square/Triangle -> RIGHT_FACE_*
+             // L1/R1 -> TRIGGER_1, L2/R2 -> TRIGGER_2, L3/R3 -> THUMB
+             // Select/Start -> MIDDLE_LEFT/MIDDLE_RIGHT
+-            state.lx = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X));
+-            state.ly = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y));
+-            state.rx = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X));
+-            state.ry = axisToByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y));
+-
+-            setButton(state, kPadBtnUp, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_UP));
+-            setButton(state, kPadBtnDown, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN));
+-            setButton(state, kPadBtnLeft, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT));
+-            setButton(state, kPadBtnRight, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT));
+-
+-            setButton(state, kPadBtnCross, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN));
+-            setButton(state, kPadBtnCircle, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT));
+-            setButton(state, kPadBtnSquare, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT));
+-            setButton(state, kPadBtnTriangle, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP));
+-
+-            setButton(state, kPadBtnL1, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1));
+-            setButton(state, kPadBtnR1, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1));
+-            setButton(state, kPadBtnL2, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2));
+-            setButton(state, kPadBtnR2, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2));
+-
+-            setButton(state, kPadBtnL3, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_THUMB));
+-            setButton(state, kPadBtnR3, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_THUMB));
+-
+-            setButton(state, kPadBtnSelect, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_LEFT));
+-            setButton(state, kPadBtnStart, IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT));
++            state.lx = axisToByte(ps2x::padAxis(gamepad, GAMEPAD_AXIS_LEFT_X));
++            state.ly = axisToByte(ps2x::padAxis(gamepad, GAMEPAD_AXIS_LEFT_Y));
++            state.rx = axisToByte(ps2x::padAxis(gamepad, GAMEPAD_AXIS_RIGHT_X));
++            state.ry = axisToByte(ps2x::padAxis(gamepad, GAMEPAD_AXIS_RIGHT_Y));
++
++            setButton(state, kPadBtnUp, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_UP));
++            setButton(state, kPadBtnDown, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN));
++            setButton(state, kPadBtnLeft, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT));
++            setButton(state, kPadBtnRight, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT));
++
++            setButton(state, kPadBtnCross, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN));
++            setButton(state, kPadBtnCircle, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT));
++            setButton(state, kPadBtnSquare, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT));
++            setButton(state, kPadBtnTriangle, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP));
++
++            setButton(state, kPadBtnL1, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1));
++            setButton(state, kPadBtnR1, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1));
++            setButton(state, kPadBtnL2, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2));
++            setButton(state, kPadBtnR2, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2));
++
++            setButton(state, kPadBtnL3, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_LEFT_THUMB));
++            setButton(state, kPadBtnR3, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_RIGHT_THUMB));
++
++            setButton(state, kPadBtnSelect, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_LEFT));
++            setButton(state, kPadBtnStart, ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT));
+         }
+ 
+         void applyKeyboardState(PadInputState &state, bool allowAnalog)
+@@ -212,23 +216,22 @@ namespace ps2_stubs
+ 
+         void resetPadStateLocked()
+         {
+-            for (PadPortState &portState : g_padPorts)
++            for (auto &slots : g_padPorts)
+             {
+-                portState = PadPortState{};
++                for (PadPortState &portState : slots)
++                {
++                    portState = PadPortState{};
++                }
+             }
+         }
+ 
+         PadPortState *lookupPadPortStateLocked(int port, int slot)
+         {
+-            if (port < 0 || port >= static_cast<int>(kPadPortCount))
++            if (ps2x::padPlayer(port, slot) < 0)
+             {
+                 return nullptr;
+             }
+-            if (slot < 0 || slot >= static_cast<int>(kPadSlotCount))
+-            {
+-                return nullptr;
+-            }
+-            return &g_padPorts[port];
++            return &g_padPorts[port][slot];
+         }
+ 
+         void initializePadPortLocked(PadPortState &portState, uint32_t dmaAddr)
+@@ -247,7 +250,7 @@ namespace ps2_stubs
+             portState.transientState = static_cast<uint32_t>(kPadStateExecCmd);
+         }
+ 
+-        uint8_t pressureValue(const PadInputState &state, const PadPortState &portState, uint16_t mask)
++        uint8_t pressureValue(const PadInputState &state, const PadPortState &portState, uint16_t mask, int at)
+         {
+             if (!portState.pressureEnabled)
+             {
+@@ -257,7 +260,12 @@ namespace ps2_stubs
+             {
+                 return 0u;
+             }
+-            return ((state.buttons & mask) == 0u) ? 0xFFu : 0u;
++            if ((state.buttons & mask) != 0u)
++            {
++                return 0u;
++            }
++            const uint8_t given = state.pressure[at - 8];
++            return given != 0u ? given : 0xFFu;
+         }
+ 
+         void fillPadStatus(uint8_t *data, const PadInputState &state, const PadPortState &portState)
+@@ -270,18 +278,18 @@ namespace ps2_stubs
+             data[5] = state.ry;
+             data[6] = state.lx;
+             data[7] = state.ly;
+-            data[8] = pressureValue(state, portState, kPadBtnRight);
+-            data[9] = pressureValue(state, portState, kPadBtnLeft);
+-            data[10] = pressureValue(state, portState, kPadBtnUp);
+-            data[11] = pressureValue(state, portState, kPadBtnDown);
+-            data[12] = pressureValue(state, portState, kPadBtnTriangle);
+-            data[13] = pressureValue(state, portState, kPadBtnCircle);
+-            data[14] = pressureValue(state, portState, kPadBtnCross);
+-            data[15] = pressureValue(state, portState, kPadBtnSquare);
+-            data[16] = pressureValue(state, portState, kPadBtnL1);
+-            data[17] = pressureValue(state, portState, kPadBtnL2);
+-            data[18] = pressureValue(state, portState, kPadBtnR1);
+-            data[19] = pressureValue(state, portState, kPadBtnR2);
++            data[8] = pressureValue(state, portState, kPadBtnRight, 8);
++            data[9] = pressureValue(state, portState, kPadBtnLeft, 9);
++            data[10] = pressureValue(state, portState, kPadBtnUp, 10);
++            data[11] = pressureValue(state, portState, kPadBtnDown, 11);
++            data[12] = pressureValue(state, portState, kPadBtnTriangle, 12);
++            data[13] = pressureValue(state, portState, kPadBtnCircle, 13);
++            data[14] = pressureValue(state, portState, kPadBtnCross, 14);
++            data[15] = pressureValue(state, portState, kPadBtnSquare, 15);
++            data[16] = pressureValue(state, portState, kPadBtnL1, 16);
++            data[17] = pressureValue(state, portState, kPadBtnR1, 17);
++            data[18] = pressureValue(state, portState, kPadBtnL2, 18);
++            data[19] = pressureValue(state, portState, kPadBtnR2, 19);
+         }
+ 
+         bool readPadPortData(int port, int slot, PS2Runtime *runtime, uint8_t *outData, uint32_t dataAddr)
+@@ -324,6 +332,7 @@ namespace ps2_stubs
+                     state.ry = backendData[5];
+                     state.lx = backendData[6];
+                     state.ly = backendData[7];
++                    std::memcpy(state.pressure, backendData + 8, sizeof(state.pressure));
+                     usedBackend = true;
+                 }
+                 else
+@@ -476,7 +485,8 @@ namespace ps2_stubs
+         PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+                                                            static_cast<int>(getRegU32(ctx, 5)));
+         int32_t state = kPadStateDisconnected;
+-        if (portState && portState->open)
++        const int player = ps2x::padPlayer(static_cast<int>(getRegU32(ctx, 4)), static_cast<int>(getRegU32(ctx, 5)));
++        if (portState && portState->open && ps2x::padConnected(player))
+         {
+             if (portState->transientState != 0u)
+             {
+@@ -545,21 +555,10 @@ namespace ps2_stubs
+             setReturnS32(ctx, currentId);
+             return;
+         case 3: // PAD_MODECUROFFS
+-            setReturnS32(ctx, 0);
++            setReturnS32(ctx, portState->analogMode ? 1 : 0);
+             return;
+-        case 4: // PAD_MODETABLE
+-            if (index == -1)
+-            {
+-                setReturnS32(ctx, 1); // one available mode
+-            }
+-            else if (index == 0)
+-            {
+-                setReturnS32(ctx, currentId);
+-            }
+-            else
+-            {
+-                setReturnS32(ctx, 0);
+-            }
++        case 4: // PAD_MODETABLE: a DualShock 2 has both; games look for the analog one here and select it
++            setReturnS32(ctx, index == -1 ? 2 : index == 0 ? kPadTypeDigital : index == 1 ? kPadTypeDualShock : 0);
+             return;
+         default:
+             setReturnS32(ctx, 0);
+@@ -666,7 +665,7 @@ namespace ps2_stubs
+             {
+                 const int gamepad = findFirstGamepad();
+                 const bool gamepadStartPressed =
+-                    (gamepad >= 0) && IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT);
++                    (gamepad >= 0) && ps2x::padButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT);
+                 const bool startPressed = (data[2] != 0xFFu || data[3] != 0xFFu ||
+                                            IsKeyDown(KEY_ENTER) || gamepadStartPressed);
+                 if (startPressed)
+@@ -705,16 +704,56 @@ namespace ps2_stubs
+ 
+     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
++        const uint8_t *align = getConstMemPtr(rdram, getRegU32(ctx, 6));
++        std::lock_guard<std::mutex> lock(g_padStateMutex);
++        PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
++                                                           static_cast<int>(getRegU32(ctx, 5)));
++        if (portState && portState->open && align)
++        {
++            std::memcpy(portState->actuators, align, kPadActuatorCount);
++        }
+         setReturnS32(ctx, 1);
+     }
+ 
+     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
++        const int port = static_cast<int>(getRegU32(ctx, 4));
++        const int slot = static_cast<int>(getRegU32(ctx, 5));
++        const uint8_t *data = getConstMemPtr(rdram, getRegU32(ctx, 6));
+         setReturnS32(ctx, 1);
++
++        float small = 0.0f, large = 0.0f;
++        {
++            std::lock_guard<std::mutex> lock(g_padStateMutex);
++            const PadPortState *portState = lookupPadPortStateLocked(port, slot);
++            if (!portState || !portState->open || !data)
++            {
++                return;
++            }
++            // Motor 0 is the small one, on or off; motor 1 is the large one, 0 to 255.
++            for (size_t i = 0; i < kPadActuatorCount; ++i)
++            {
++                if (portState->actuators[i] == 0u)
++                {
++                    small = (data[i] & 1u) != 0u ? 1.0f : 0.0f;
++                }
++                else if (portState->actuators[i] == 1u)
++                {
++                    large = static_cast<float>(data[i]) / 255.0f;
++                }
++            }
++        }
++        const int player = ps2x::padPlayer(port, slot);
++        static const bool s_trace = std::getenv("PS2X_TRACE") != nullptr;
++        static std::atomic<uint32_t> s_seen[ps2x::kPadPlayers]{};
++        const uint32_t seen = static_cast<uint32_t>(large * 255.0f) << 1 | (small != 0.0f ? 1u : 0u);
++        if (s_trace && s_seen[player].exchange(seen) != seen)
++        {
++            std::fprintf(stderr, "[vib] player=%d small=%.0f large=%.2f\n", player + 1, small, large);
++        }
++        ps2x::setRumble(ps2x::padRoute(ps2x::hostSettings(), player).controller, small, large);
+     }
+ 
+     void scePadSetButtonInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -747,6 +786,11 @@ namespace ps2_stubs
+         }
+ 
+         portState->analogMode = (getRegU32(ctx, 6) != 0u);
++        static const bool s_trace = std::getenv("PS2X_TRACE") != nullptr;
++        if (s_trace)
++        {
++            std::fprintf(stderr, "[pad] port=%u slot=%u %s\n", getRegU32(ctx, 4), getRegU32(ctx, 5), portState->analogMode ? "analog" : "digital");
++        }
+         portState->reqState = 0u;
+         queueExecCmdStateLocked(*portState);
+         setReturnS32(ctx, 1);
+@@ -900,7 +944,8 @@ namespace ps2_stubs
+         (void)runtime;
+         const uint32_t index = getRegU32(ctx, 4);
+         std::lock_guard<std::mutex> lock(g_padStateMutex);
+-        const bool open = index < kPad2SocketCount && g_pad2Sockets[index].open;
++        const bool open = index < kPad2SocketCount && g_pad2Sockets[index].open &&
++                          ps2x::padConnected(ps2x::padPlayer(g_pad2Sockets[index].port, g_pad2Sockets[index].slot));
+         setReturnS32(ctx, open ? kPad2StateStable : kPad2StateNoLink);
+     }
+ 
+@@ -969,12 +1014,25 @@ namespace ps2_stubs
+ 
+     void sceVibSetActParam(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        (void)rdram;
+         (void)runtime;
+-        // No host rumble yet; accept the motor values so the game's actuator updates succeed.
+         const uint32_t index = getRegU32(ctx, 4);
++        const uint32_t dataSize = getRegU32(ctx, 7);
++        const uint8_t *data = getConstMemPtr(rdram, getRegU32(ctx, 8));
+         std::lock_guard<std::mutex> lock(g_padStateMutex);
+         const bool open = index < kPad2SocketCount && g_pad2Sockets[index].open;
++        if (open && data && dataSize != 0u)
++        {
++            // The values are packed as bits in profile order: one for the small motor, eight for the large one.
++            const uint32_t bits = data[0] | (dataSize > 1u ? static_cast<uint32_t>(data[1]) << 8 : 0u);
++            static uint32_t s_seen = 0;
++            if (std::getenv("PS2X_TRACE") && bits != s_seen)
++            {
++                s_seen = bits;
++                std::fprintf(stderr, "[vib] size=%u bits=%04x\n", dataSize, bits);
++            }
++            const int player = ps2x::padPlayer(g_pad2Sockets[index].port, g_pad2Sockets[index].slot);
++            ps2x::setRumble(ps2x::padRoute(ps2x::hostSettings(), player).controller, (bits & 1u) != 0u ? 1.0f : 0.0f, static_cast<float>((bits >> 1) & 0xFFu) / 255.0f);
++        }
+         setReturnS32(ctx, open ? 1 : 0);
+     }
+ 
+@@ -998,7 +1056,7 @@ namespace ps2_stubs
+             {
+                 for (size_t slot = 0; slot < kPadDebugSlotCount; ++slot)
+                 {
+-                    const PadPortState &src = g_padPorts[port];
++                    const PadPortState &src = g_padPorts[port][slot];
+                     PadDebugPortSnapshot &dst = snapshot.ports[port][slot];
+                     dst.open = src.open;
+                     dst.analogMode = src.analogMode;
+diff --git a/ps2xRuntime/src/lib/game_override_motogp3.cpp b/ps2xRuntime/src/lib/game_override_motogp3.cpp
+new file mode 100644
+index 0000000..94bd9bc
+--- /dev/null
++++ b/ps2xRuntime/src/lib/game_override_motogp3.cpp
+@@ -0,0 +1,234 @@
++// MotoGP 3 (Europe), SCES_509.82: the port's settings in the game's own Options > Screen menu.
++#include "runtime/ps2_game_menu_row.h"
++
++#include "game_overrides.h"
++#include "ps2_runtime.h"
++#include "runtime/ps2_host_settings.h"
++#include "raylib.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <string>
++
++namespace
++{
++    constexpr uint32_t kScreenMenuUpdate = 0x179218u; // runs once per frame while the menu is open, a0: the options job
++    constexpr uint32_t kScreenMenuList = 0x27Cu;      // the menu's cursor, inside the job
++    // Fields of the game's list cursor.
++    constexpr uint32_t kListPad = 0x0u, kListCount = 0x4u, kListCursor = 0xCu;
++    // What the game reads from each controller, already with key repeat.
++    constexpr uint32_t kPadStride = 400u, kPadConfirm = 0x340F44u, kPadHorizontal = 0x340F94u, kPadVertical = 0x340F98u;
++    enum Row { Resolution, Shape, Detail, Effects, More, RowCount };
++    constexpr uint32_t kWidescreen = 0x34E259u; // one byte, the game's Screen Type option: 0 normal, 1 wide
++    constexpr uint32_t kGameRows = 2u; // ours come after them
++
++    constexpr uint32_t kTangent = 0x29D280u;
++
++    PS2Runtime::RecompiledFunction g_update = nullptr;
++    PS2Runtime::RecompiledFunction g_tangent = nullptr;
++    std::atomic<int64_t> g_seenMs{-1000}; // when the menu last ran
++    std::atomic<int> g_selected{-1};
++    std::atomic<int> g_steps[RowCount]{};
++
++    int64_t nowMs()
++    {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    uint32_t read32(const uint8_t *rdram, uint32_t address)
++    {
++        uint32_t value = 0u;
++        std::memcpy(&value, rdram + (address & PS2_RAM_MASK), sizeof(value));
++        return value;
++    }
++
++    void write32(uint8_t *rdram, uint32_t address, uint32_t value)
++    {
++        std::memcpy(rdram + (address & PS2_RAM_MASK), &value, sizeof(value));
++    }
++
++    void screenMenuUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t list = getRegU32(ctx, 4) + kScreenMenuList;
++        const uint32_t pad = std::min(read32(rdram, list + kListPad), 7u) * kPadStride;
++        write32(rdram, list + kListCount, kGameRows + RowCount);
++
++        const uint32_t cursor = read32(rdram, list + kListCursor);
++        const bool ours = cursor >= kGameRows && cursor < kGameRows + RowCount;
++        if (ours)
++        {
++            const bool confirmed = read32(rdram, kPadConfirm + pad) != 0u;
++            const int32_t horizontal = static_cast<int32_t>(read32(rdram, kPadHorizontal + pad));
++            // The game does not know these rows: confirming one would close the menu and lead nowhere.
++            write32(rdram, kPadConfirm + pad, 0u);
++            if (confirmed || horizontal != 0)
++            {
++                g_steps[cursor - kGameRows].fetch_add(horizontal < 0 ? -1 : 1);
++                // Arriving at the row again makes the game play its own cursor sound.
++                write32(rdram, list + kListCursor, cursor - 1u);
++                write32(rdram, kPadVertical + pad, 1u);
++            }
++        }
++        g_selected.store(ours ? static_cast<int>(cursor - kGameRows) : -1);
++        g_seenMs.store(nowMs());
++        g_update(rdram, ctx, runtime);
++    }
++
++    // The game's widescreen mode keeps the sides of the picture and cuts its top and bottom. Opening the camera by
++    // 4/3 keeps the height instead and shows more at the sides. The camera and the checks for what is in view all
++    // start from the tangent of half its angle.
++    bool widensView(const uint8_t *rdram, R5900Context *ctx)
++    {
++        if (rdram[kWidescreen] == 0u)
++            return false;
++        switch (getRegU32(ctx, 31))
++        {
++        case 0x1A4D50u: // scenery, far
++        case 0x27A9B8u: // scenery, near
++        case 0x1D9DF4u: // the other riders
++            return true;
++        case 0x2979C8u: // a projection: only the race camera's, called from 0x114110
++        {
++            const uint32_t caller = read32(rdram, getRegU32(ctx, 29) + 0x28u);
++            return caller > 0x114110u && caller < 0x11480Cu;
++        }
++        default:
++            return false;
++        }
++    }
++
++    void tangent(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        if (widensView(rdram, ctx))
++            ctx->f[12] = std::atan(std::tan(ctx->f[12]) * (4.0f / 3.0f));
++        g_tangent(rdram, ctx, runtime);
++    }
++
++    void drawRows(const Rectangle &picture);
++    bool updateWidescreen(uint8_t *rdram, bool wanted);
++
++    void applyMotoGp3(PS2Runtime &runtime)
++    {
++        if (!runtime.hasFunction(kScreenMenuUpdate) || !runtime.hasFunction(kTangent))
++            return;
++        const PS2Runtime::RecompiledFunction original = runtime.lookupFunction(kScreenMenuUpdate);
++        if (original == &screenMenuUpdate)
++            return;
++        g_update = original;
++        runtime.registerFunction(kScreenMenuUpdate, &screenMenuUpdate);
++        g_tangent = runtime.lookupFunction(kTangent);
++        runtime.registerFunction(kTangent, &tangent);
++        ps2x::setGameScreen({&drawRows, &updateWidescreen});
++    }
++
++    // The game's own labels are pictures; this is the closest letter Windows has. Loaded at the size it is drawn.
++    const Font &menuFont(int size)
++    {
++        static Font s_font{};
++        static int s_size = 0;
++        if (s_size != size)
++        {
++            if (s_size != 0 && s_font.texture.id != GetFontDefault().texture.id)
++                UnloadFont(s_font);
++            s_size = size;
++            s_font = GetFontDefault();
++            for (const char *file : {"C:/Windows/Fonts/ariblk.ttf", "C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"})
++            {
++                if (!FileExists(file))
++                    continue;
++                int letters[0x100 - 0x20];
++                for (int i = 0; i < 0x100 - 0x20; ++i)
++                    letters[i] = 0x20 + i;
++                s_font = LoadFontEx(file, size, letters, 0x100 - 0x20);
++                break;
++            }
++        }
++        return s_font;
++    }
++}
++
++PS2_REGISTER_GAME_OVERRIDE("MotoGP 3: port settings in Options > Screen", "SCES_509.82", 0u, 0u, applyMotoGp3)
++
++namespace
++{
++bool updateWidescreen(uint8_t *rdram, bool wanted)
++{
++    static bool s_forced = false;
++    // Loading a saved game brings its own value back, so it is written for as long as it is wanted.
++    if (wanted || s_forced)
++        rdram[kWidescreen] = wanted ? 1u : 0u;
++    s_forced = wanted;
++    return rdram[kWidescreen] != 0u;
++}
++
++void drawRows(const Rectangle &picture)
++{
++    using namespace ps2x;
++    HostSettings &settings = hostSettings();
++    bool changed = false;
++    for (int row = 0; row < RowCount; ++row)
++    {
++        const int steps = g_steps[row].exchange(0);
++        if (steps == 0)
++            continue;
++        changed = true;
++        switch (row)
++        {
++        case Resolution: stepResolution(settings, steps, GetMonitorHeight(GetCurrentMonitor())); break;
++        case Shape: stepSetting(settings.aspect, steps); break;
++        case Detail: stepDetail(settings, steps); break;
++        case Effects: stepSetting(settings.effect, steps); break;
++        default: requestSettingsMenu(); break;
++        }
++    }
++    if (changed)
++        saveHostSettings();
++    static bool s_open = false;
++    if (!guestPaused()) // the port's own menu stops the game's with the rows still in view
++        s_open = nowMs() - g_seenMs.load() <= 100;
++    if (!s_open)
++        return;
++
++    // Measured on the game's own rows, as parts of the picture.
++    const auto x = [&](float part) { return picture.x + part * picture.width; };
++    const auto y = [&](float part) { return picture.y + part * picture.height; };
++    const Color ink{0x28, 0x24, 0x2C, 0xFF}, paper{0xBE, 0xBC, 0xC4, 0xFF}, chosen{0xE6, 0xE1, 0x00, 0xFF};
++    const float line = std::max(1.0f, picture.height / 448.0f);
++    const Font &font = menuFont(std::max(10, static_cast<int>(picture.height * 0.049f)));
++    const auto pill = [&](float left, float right, float middle, bool selected, const std::string &text)
++    {
++        const Rectangle box{x(left), y(middle - 0.027f), x(right) - x(left), 0.054f * picture.height};
++        DrawRectangleRounded(box, 1.0f, 16, selected ? BLACK : ink);
++        if (!selected)
++            DrawRectangleRounded({box.x + line, box.y + line, box.width - 2.0f * line, box.height - 2.0f * line}, 1.0f, 16, paper);
++        float size = static_cast<float>(font.baseSize);
++        Vector2 extent = MeasureTextEx(font, text.c_str(), size, 0.0f);
++        if (const float room = box.width - box.height * 0.7f; extent.x > room)
++        {
++            size *= room / extent.x;
++            extent = MeasureTextEx(font, text.c_str(), size, 0.0f);
++        }
++        DrawTextEx(font, text.c_str(), {std::round(box.x + (box.width - extent.x) * 0.5f), std::round(box.y + (box.height - extent.y) * 0.5f)}, size, 0.0f,
++                   selected ? chosen : BLACK);
++    };
++
++    const std::string rows[RowCount][2] = {
++        {"Resolución", resolutionName(settings)},
++        {"Forma", settingName(settings.aspect)},
++        {"Detalle 3D", detailName(settings)},
++        {"Efectos", settingName(settings.effect)},
++        {"Mandos y más", "Abrir"}};
++    const auto middleOf = [](int row) { return 0.4495f + 0.0729f * static_cast<float>(row); };
++    DrawRectangleRec({x(0.4016f), y(0.377f), line, y(middleOf(RowCount - 1)) - y(0.377f)}, ink);
++    for (int row = 0; row < RowCount; ++row)
++    {
++        const bool selected = g_selected.load() == row;
++        DrawRectangleRec({x(0.4016f), y(middleOf(row)), x(0.432f) - x(0.4016f), line}, ink);
++        pill(0.430f, 0.647f, middleOf(row), selected, rows[row][0]);
++        pill(0.662f, 0.955f, middleOf(row), selected, selected && row != More ? "<  " + rows[row][1] + "  >" : rows[row][1]);
++    }
++}
++}
+diff --git a/ps2xRuntime/src/lib/games_database.cpp b/ps2xRuntime/src/lib/games_database.cpp
+index 2e7755b..19b2148 100644
+--- a/ps2xRuntime/src/lib/games_database.cpp
++++ b/ps2xRuntime/src/lib/games_database.cpp
+@@ -91,7 +91,8 @@ static const std::unordered_map<std::string, std::string> gameDatabase =
+     { "SLUS-20202", "Crazy Taxi (USA)" },
+     { "SLPM-65368", "D.N.Angel - TV Animation Series (Japan)" },
+     { "PSXC-00203", "DESR-7000-DESR-5000-DESR-7100-DESR-5100 Senyou - PSX Update Disc Ver. 1.31 (Japan)" },
+-    { "SCES-51190", "Dark Chronicle (Europe)" },
++    { "SCES-50982", "MotoGP 3 (Europe)" },
++            { "SCES-51190", "Dark Chronicle (Europe)" },
+     { "PAPX-90506", "Dark Chronicle (Japan) (Demo)" },
+     { "SCES-50295", "Dark Cloud (Europe)" },
+     { "SCPS-15004", "Dark Cloud (Japan)" },
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 9281d5f..bf9ce3f 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -147,7 +147,7 @@ void GS::reset()
+     m_scanmsk = 0u;
+     m_dimx = 0u;
+     m_dthe = 0u;
+-    m_colclamp = 0u;
++    m_colclamp = 1u; // the usual setting, for programs that never write it
+     m_texa = {0u, false, 0u};
+     m_texclut = {0u, 0u, 0u};
+     m_bitbltbuf = {};
+@@ -685,7 +685,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ 
+         recordGifTagDebugEventUnlocked(sizeBytes, nloop, flg, nreg);
+ 
+-        bool pre = ((tagLo >> 46) & 1) != 0;
++        // PRE and PRIM only count in PACKED mode: Shrek 2 sets PRIM itself and then sends REGLIST tags with PRE=1, PRIM=0.
++        const bool pre = flg == GIF_FMT_PACKED && ((tagLo >> 46) & 1) != 0;
+         if (pre)
+         {
+             writeRegisterUnlocked(GS_REG_PRIM, (tagLo >> 47) & 0x7FF);
+@@ -930,7 +931,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+         GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
+         vtx.x = static_cast<float>(x) / 16.0f;
+         vtx.y = static_cast<float>(y) / 16.0f;
+-        vtx.z = static_cast<float>(z);
++        vtx.z = static_cast<double>(z);
+         vtx.r = m_curR;
+         vtx.g = m_curG;
+         vtx.b = m_curB;
+@@ -967,7 +968,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+         GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
+         vtx.x = static_cast<float>(x) / 16.0f;
+         vtx.y = static_cast<float>(y) / 16.0f;
+-        vtx.z = static_cast<float>(z);
++        vtx.z = static_cast<double>(z);
+         vtx.r = m_curR;
+         vtx.g = m_curG;
+         vtx.b = m_curB;
+@@ -1001,7 +1002,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+         GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
+         vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
+         vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
+-        vtx.z = static_cast<float>((hi >> 4) & 0xFFFFFF);
++        vtx.z = static_cast<double>((hi >> 4) & 0xFFFFFF);
+         vtx.r = m_curR;
+         vtx.g = m_curG;
+         vtx.b = m_curB;
+@@ -1032,7 +1033,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+         GSVertex &vtx = m_vtxQueue[m_vtxCount % kMaxVerts];
+         vtx.x = static_cast<float>(lo & 0xFFFF) / 16.0f;
+         vtx.y = static_cast<float>((lo >> 32) & 0xFFFF) / 16.0f;
+-        vtx.z = static_cast<float>(hi & 0xFFFFFFFF);
++        vtx.z = static_cast<double>(hi & 0xFFFFFFFF);
+         vtx.r = m_curR;
+         vtx.g = m_curG;
+         vtx.b = m_curB;
+@@ -1472,6 +1473,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+             lo = (lo & ~mask) | (id & mask);
+             m_privRegs->siglblid = (m_privRegs->siglblid & 0xFFFFFFFF00000000ULL) | lo;
+             m_privRegs->csr.fetch_or(0x1);
++            if ((m_privRegs->imr & (1u << 8)) == 0u) // IMR.SIGMSK
++                m_privRegs->irqEvents.fetch_or(0x1);
+         }
+         break;
+     }
+@@ -1483,7 +1486,11 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+             m_backend->Sync(GSSyncReason::Finish);
+         }
+         if (m_privRegs)
++        {
+             m_privRegs->csr.fetch_or(0x2);
++            if ((m_privRegs->imr & (1u << 9)) == 0u) // IMR.FINISHMSK
++                m_privRegs->irqEvents.fetch_or(0x2);
++        }
+         break;
+     }
+     case GS_REG_LABEL:
+diff --git a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+index e69e2f0..6538acf 100644
+--- a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
++++ b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
+@@ -335,6 +335,18 @@ namespace GSMem
+             out[3] = Traits::Read(table, data, bp, bw, u1, v1, &cache);
+         }
+ 
++        template <PixelStorageMode psm, const auto& table>
++        PS2_FLATTEN void FetchRow(const u8* data, u32 bp, u32 bw, const int* u, u32 v, int count, u32* out)
++        {
++            for (int i = 0; i < count; ++i)
++                out[i] = PixelStorageTraits<psm>::Read(table, data, bp, bw, static_cast<u32>(u[i]), v);
++        }
++
++        void FetchNoRow(const u8*, u32, u32, const int*, u32, int count, u32* out)
++        {
++            std::fill_n(out, count, 0u);
++        }
++
+         void FetchNoQuad(TexturePageCache&, const u8*, u32, u32, u32, u32, u32, u32, u32* out)
+         {
+             out[0] = out[1] = out[2] = out[3] = 0u;
+@@ -376,6 +388,46 @@ namespace GSMem
+         }
+     }
+ 
++    uint32_t TexelOffsetT8(uint32_t bp, uint32_t bw, uint32_t x, uint32_t y)
++    {
++        return PixelOffset<P8, PageTableP8>(bp, bw, x, y);
++    }
++
++    TextureRowFetchFn TextureRowFetcher(uint32_t psm)
++    {
++        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
++        {
++        case C32:
++            return FetchRow<C32, PageTableC32>;
++        case C24:
++            return FetchRow<C24, PageTableC32>;
++        case C16:
++            return FetchRow<C16, PageTableC16>;
++        case C16S:
++            return FetchRow<C16S, PageTableC16S>;
++        case P8:
++            return FetchRow<P8, PageTableP8>;
++        case P4:
++            return FetchRow<P4, PageTableP4>;
++        case P8H:
++            return FetchRow<P8H, PageTableC32>;
++        case P4HL:
++            return FetchRow<P4HL, PageTableC32>;
++        case P4HH:
++            return FetchRow<P4HH, PageTableC32>;
++        case Z32:
++            return FetchRow<Z32, PageTableZ32>;
++        case Z24:
++            return FetchRow<Z24, PageTableZ32>;
++        case Z16:
++            return FetchRow<Z16, PageTableZ16>;
++        case Z16S:
++            return FetchRow<Z16S, PageTableZ16S>;
++        default:
++            return FetchNoRow;
++        }
++    }
++
+     TextureQuadFetchFn TextureQuadFetcher(u32 psm)
+     {
+         switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+diff --git a/ps2xRuntime/src/lib/ps2_host_settings.cpp b/ps2xRuntime/src/lib/ps2_host_settings.cpp
+new file mode 100644
+index 0000000..15414f4
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_host_settings.cpp
+@@ -0,0 +1,337 @@
++#include "runtime/ps2_host_settings.h"
++#include "ps2_host_backend.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++
++namespace ps2x
++{
++    namespace
++    {
++        const char *const kButtonNames[PadButtonCount] = {
++            "select", "l3", "r3", "start", "up", "right", "down", "left",
++            "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
++
++        std::filesystem::path g_file;
++        std::atomic<bool> g_paused{false};
++        std::atomic<bool> g_menuRequested{false};
++
++        // Calls visit(name, value&) for every setting that is a plain number.
++        template <typename Visit>
++        void eachNumber(HostSettings &s, Visit visit)
++        {
++            visit("fullscreen", s.fullscreen);
++            visit("window_height", s.windowHeight);
++            visit("aspect", s.aspect);
++            visit("filter", s.filter);
++            visit("effect", s.effect);
++            visit("detail", s.detail);
++            visit("anisotropy", s.anisotropy);
++            visit("replace_textures", s.replaceTextures);
++            visit("save_textures", s.saveTextures);
++            visit("show_fps", s.showFps);
++            visit("volume", s.volume);
++            visit("mute_unfocused", s.muteUnfocused);
++            visit("pause_unfocused", s.pauseUnfocused);
++            visit("vibration", s.vibration);
++            visit("triggers_as_pedals", s.triggersAsPedals);
++            visit("dead_zone", s.deadZone);
++            visit("player1_controller", s.firstPlayerController);
++            for (int i = 0; i < kPadPlayers - 1; ++i)
++                visit("player" + std::to_string(i + 2), s.otherPlayers[i]);
++            for (int i = 0; i < PadButtonCount; ++i)
++            {
++                visit(std::string("key_") + kButtonNames[i], s.keys[i][0]);
++                visit(std::string("key2_") + kButtonNames[i], s.keys[i][1]);
++                visit(std::string("button_") + kButtonNames[i], s.buttons[i]);
++            }
++        }
++
++        constexpr int kDetails[] = {0, 2, 4, 6, 8};
++        constexpr int kAnisotropies[] = {0, 2, 4, 8, 16};
++        template <size_t Count>
++        int stepped(const int (&values)[Count], int value, int by)
++        {
++            const int count = static_cast<int>(Count);
++            const int at = static_cast<int>(std::find(values, values + count, value) - values) % count;
++            return values[((at + by) % count + count) % count];
++        }
++
++        void sanitize(HostSettings &s)
++        {
++            s.detail = stepped(kDetails, s.detail, 0);
++            s.anisotropy = stepped(kAnisotropies, s.anisotropy, 0);
++            if (static_cast<int>(s.aspect) < 0 || s.aspect >= Aspect::Count)
++                s.aspect = Aspect::Tv43;
++            if (static_cast<int>(s.filter) < 0 || s.filter >= Filter::Count)
++                s.filter = Filter::Smooth;
++            if (static_cast<int>(s.effect) < 0 || s.effect >= Effect::Count)
++                s.effect = Effect::None;
++            for (PadDevice &device : s.otherPlayers)
++                if (static_cast<int>(device) < 0 || device >= PadDevice::Count)
++                    device = PadDevice::Controller;
++            s.windowHeight = s.windowHeight <= 0 ? 0 : std::clamp(s.windowHeight, 240, 4320);
++            s.volume = std::clamp(s.volume, 0, 100);
++            s.deadZone = s.deadZone >= 0.0f && s.deadZone <= 0.9f ? s.deadZone : 0.15f;
++        }
++    }
++
++    std::array<std::array<int, 2>, PadButtonCount> HostSettings::defaultKeys()
++    {
++        std::array<std::array<int, 2>, PadButtonCount> k{};
++        k[PadSelect] = {KEY_TAB, 0};
++        k[PadL3] = {KEY_LEFT_CONTROL, 0};
++        k[PadR3] = {KEY_RIGHT_CONTROL, 0};
++        k[PadStart] = {KEY_ENTER, 0};
++        k[PadUp] = {KEY_UP, KEY_W};
++        k[PadRight] = {KEY_RIGHT, KEY_D};
++        k[PadDown] = {KEY_DOWN, KEY_S};
++        k[PadLeft] = {KEY_LEFT, KEY_A};
++        k[PadL2] = {KEY_LEFT_SHIFT, 0};
++        k[PadR2] = {KEY_RIGHT_SHIFT, 0};
++        k[PadL1] = {KEY_Q, 0};
++        k[PadR1] = {KEY_E, 0};
++        k[PadTriangle] = {KEY_V, KEY_KP_1};
++        k[PadCircle] = {KEY_C, KEY_BACKSPACE};
++        k[PadCross] = {KEY_X, KEY_SPACE};
++        k[PadSquare] = {KEY_Z, KEY_KP_0};
++        return k;
++    }
++
++    PadKeys HostSettings::keysOf(PadDevice device)
++    {
++        PadKeys k{};
++        if (device == PadDevice::KeysIJKL)
++        {
++            k[PadStart] = {KEY_P, 0};
++            k[PadUp] = {KEY_I, 0};
++            k[PadRight] = {KEY_L, 0};
++            k[PadDown] = {KEY_K, 0};
++            k[PadLeft] = {KEY_J, 0};
++            k[PadL1] = {KEY_U, 0};
++            k[PadR1] = {KEY_O, 0};
++            k[PadTriangle] = {KEY_H, 0};
++            k[PadCircle] = {KEY_M, 0};
++            k[PadCross] = {KEY_N, 0};
++            k[PadSquare] = {KEY_B, 0};
++        }
++        else if (device == PadDevice::KeysNumpad)
++        {
++            k[PadStart] = {KEY_KP_ADD, 0};
++            k[PadUp] = {KEY_KP_8, 0};
++            k[PadRight] = {KEY_KP_6, 0};
++            k[PadDown] = {KEY_KP_5, 0};
++            k[PadLeft] = {KEY_KP_4, 0};
++            k[PadL1] = {KEY_KP_7, 0};
++            k[PadR1] = {KEY_KP_9, 0};
++            k[PadTriangle] = {KEY_KP_1, 0};
++            k[PadCircle] = {KEY_KP_3, 0};
++            k[PadCross] = {KEY_KP_0, 0};
++            k[PadSquare] = {KEY_KP_DECIMAL, 0};
++        }
++        return k;
++    }
++
++    int padPlayer(int port, int slot)
++    {
++        if (port == 0)
++            return slot == 0 ? 0 : -1;
++        return port == 1 && slot >= 0 && slot < kPadPlayers - 1 ? 1 + slot : -1;
++    }
++
++    PadRoute padRoute(const HostSettings &settings, int player)
++    {
++        PadRoute route{false, {}, -1};
++        if (player < 0 || player >= kPadPlayers)
++            return route;
++        const auto usesController = [&](int p)
++        { return p == 0 ? settings.firstPlayerController : settings.otherPlayers[p - 1] == PadDevice::Controller; };
++        if (usesController(player))
++        {
++            route.controller = 0;
++            for (int before = 0; before < player; ++before)
++                route.controller += usesController(before);
++        }
++        if (player > 0)
++        {
++            route.keyboard = !usesController(player);
++            route.keys = HostSettings::keysOf(settings.otherPlayers[player - 1]);
++            return route;
++        }
++        // The keys lent to another player stop being player 1's.
++        route.keyboard = true;
++        route.keys = settings.keys;
++        for (const PadDevice device : settings.otherPlayers)
++            for (const auto &lent : HostSettings::keysOf(device))
++                for (auto &keys : route.keys)
++                    for (int &key : keys)
++                        if (key != 0 && key == lent[0])
++                            key = 0;
++        return route;
++    }
++
++    std::array<int, PadButtonCount> HostSettings::defaultButtons()
++    {
++        std::array<int, PadButtonCount> b{};
++        b[PadSelect] = GAMEPAD_BUTTON_MIDDLE_LEFT;
++        b[PadL3] = GAMEPAD_BUTTON_LEFT_THUMB;
++        b[PadR3] = GAMEPAD_BUTTON_RIGHT_THUMB;
++        b[PadStart] = GAMEPAD_BUTTON_MIDDLE_RIGHT;
++        b[PadUp] = GAMEPAD_BUTTON_LEFT_FACE_UP;
++        b[PadRight] = GAMEPAD_BUTTON_LEFT_FACE_RIGHT;
++        b[PadDown] = GAMEPAD_BUTTON_LEFT_FACE_DOWN;
++        b[PadLeft] = GAMEPAD_BUTTON_LEFT_FACE_LEFT;
++        b[PadL2] = GAMEPAD_BUTTON_LEFT_TRIGGER_2;
++        b[PadR2] = GAMEPAD_BUTTON_RIGHT_TRIGGER_2;
++        b[PadL1] = GAMEPAD_BUTTON_LEFT_TRIGGER_1;
++        b[PadR1] = GAMEPAD_BUTTON_RIGHT_TRIGGER_1;
++        b[PadTriangle] = GAMEPAD_BUTTON_RIGHT_FACE_UP;
++        b[PadCircle] = GAMEPAD_BUTTON_RIGHT_FACE_RIGHT;
++        b[PadCross] = GAMEPAD_BUTTON_RIGHT_FACE_DOWN;
++        b[PadSquare] = GAMEPAD_BUTTON_RIGHT_FACE_LEFT;
++        return b;
++    }
++
++    HostSettings &hostSettings()
++    {
++        static HostSettings settings;
++        return settings;
++    }
++
++    std::filesystem::path hostFolder() { return g_file.parent_path(); }
++
++    void loadHostSettings(const std::filesystem::path &file)
++    {
++        g_file = file;
++        HostSettings loaded;
++        std::ifstream in(file);
++        std::string line;
++        while (std::getline(in, line))
++        {
++            const size_t equals = line.find('=');
++            if (equals == std::string::npos)
++                continue;
++            const std::string name = line.substr(0, equals);
++            const char *text = line.c_str() + equals + 1;
++            char *end = nullptr;
++            const double number = std::strtod(text, &end);
++            if (end == text || !(number > -1e6 && number < 1e6))
++                continue;
++            eachNumber(loaded, [&](const std::string &key, auto &value)
++                       {
++                           if (key == name)
++                               value = static_cast<std::decay_t<decltype(value)>>(static_cast<std::conditional_t<std::is_enum_v<std::decay_t<decltype(value)>>, int, double>>(number)); });
++        }
++        sanitize(loaded);
++        hostSettings() = loaded;
++    }
++
++    void saveHostSettings()
++    {
++        if (g_file.empty())
++            return;
++        std::ofstream out(g_file, std::ios::trunc);
++        eachNumber(hostSettings(), [&](const std::string &key, auto &value)
++                   {
++                       if constexpr (std::is_enum_v<std::decay_t<decltype(value)>>)
++                           out << key << '=' << static_cast<int>(value) << '\n';
++                       else
++                           out << key << '=' << value << '\n'; });
++    }
++
++    void stepResolution(HostSettings &settings, int by, int tallest)
++    {
++        std::vector<int> heights{0};
++        for (const int height : {480, 720, 960, 1080, 1440, 2160})
++            if (height <= tallest)
++                heights.push_back(height);
++        const int count = static_cast<int>(heights.size()) + 1;
++        int at = 0;
++        if (settings.fullscreen)
++            at = count - 1;
++        else if (const auto found = std::find(heights.begin(), heights.end(), settings.windowHeight); found != heights.end())
++            at = static_cast<int>(found - heights.begin());
++        at = ((at + by) % count + count) % count;
++        settings.fullscreen = at == count - 1;
++        if (!settings.fullscreen)
++            settings.windowHeight = heights[static_cast<size_t>(at)];
++    }
++
++    void stepDetail(HostSettings &settings, int by) { settings.detail = stepped(kDetails, settings.detail, by); }
++    void stepAnisotropy(HostSettings &settings, int by) { settings.anisotropy = stepped(kAnisotropies, settings.anisotropy, by); }
++
++    std::string detailName(const HostSettings &settings)
++    {
++        return settings.detail == 0 ? "Original" : std::to_string(settings.detail) + "x";
++    }
++
++    std::string anisotropyName(const HostSettings &settings)
++    {
++        return settings.detail == 0 ? "Con detalle 2x o más" : settings.anisotropy == 0 ? "Original" : std::to_string(settings.anisotropy) + "x";
++    }
++
++    int windowWidth(const HostSettings &settings, int height)
++    {
++        return settings.aspect == Aspect::Wide ? height * 16 / 9 : height * 4 / 3;
++    }
++
++    std::string resolutionName(const HostSettings &settings)
++    {
++        if (settings.fullscreen)
++            return "Pantalla completa";
++        if (settings.windowHeight <= 0)
++            return "Normal";
++        return std::to_string(windowWidth(settings, settings.windowHeight)) + " x " + std::to_string(settings.windowHeight);
++    }
++
++    const char *settingName(Aspect value)
++    {
++        return value == Aspect::Stretch ? "Llenar la pantalla" : value == Aspect::Wide ? "16:9 real" : "4:3 (original)";
++    }
++
++    const char *settingName(Filter value)
++    {
++        return value == Filter::Smooth ? "Suave" : value == Filter::Sharp ? "Nítido" : "Píxeles";
++    }
++
++    const char *settingName(Effect value)
++    {
++        switch (value)
++        {
++        case Effect::SmoothEdges: return "Bordes suaves";
++        case Effect::SmoothEdgesGlow: return "Bordes y brillo";
++        case Effect::Television: return "Tele antigua";
++        default: return "Ninguno";
++        }
++    }
++
++    void requestSettingsMenu() { g_menuRequested.store(true); }
++    bool takeSettingsMenuRequest() { return g_menuRequested.exchange(false); }
++
++    void setGuestPaused(bool paused)
++    {
++        g_paused.store(paused, std::memory_order_release);
++    }
++
++    bool guestPaused()
++    {
++        return g_paused.load(std::memory_order_acquire);
++    }
++
++    std::string guessPadMapping(const std::string &guid, int axes, int buttons, int hats)
++    {
++        // Bluetooth controllers made for phones (GameSir and many others) number their buttons as Android does.
++        // On Windows their triggers repeat the Y and Rz axes, so the right stick is 3 and 4 and the triggers are buttons.
++        if (guid.size() != 32 || hats < 1 || buttons < 15 || (axes != 4 && axes != 6))
++            return {};
++        return guid + ",Mando,a:b0,b:b1,x:b3,y:b4,leftshoulder:b6,rightshoulder:b7,lefttrigger:b8,righttrigger:b9,"
++                      "back:b10,start:b11,guide:b12,leftstick:b13,rightstick:b14,"
++                      "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,leftx:a0,lefty:a1," +
++               (axes == 6 ? "rightx:a3,righty:a4," : "rightx:a2,righty:a3,") + "platform:Windows,";
++    }
++}
+diff --git a/ps2xRuntime/src/lib/ps2_overlays.cpp b/ps2xRuntime/src/lib/ps2_overlays.cpp
+new file mode 100644
+index 0000000..9355347
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_overlays.cpp
+@@ -0,0 +1,80 @@
++#include "runtime/ps2_overlays.h"
++
++#include <cstring>
++#include <iostream>
++#include <vector>
++
++namespace
++{
++    struct Loaded
++    {
++        PS2Overlay info;
++        std::vector<PS2Runtime::RecompiledFunction> functions; // one slot per instruction
++    };
++
++    std::vector<Loaded> &overlays()
++    {
++        static std::vector<Loaded> list;
++        return list;
++    }
++
++    uint32_t wordAt(const uint8_t *rdram, uint32_t address)
++    {
++        uint32_t word;
++        std::memcpy(&word, rdram + (address & PS2_RAM_MASK), sizeof(word));
++        return word;
++    }
++
++    bool probesMatch(const Loaded &overlay, const uint8_t *rdram)
++    {
++        for (const PS2OverlayProbe &probe : overlay.info.probes)
++            if (wordAt(rdram, probe.address) != probe.word)
++                return false;
++        return true;
++    }
++
++    bool textMatches(const Loaded &overlay, const uint8_t *rdram)
++    {
++        uint64_t hash = 0xCBF29CE484222325ull;
++        for (uint32_t offset = 0; offset < overlay.info.textSize; offset += 4)
++            hash = (hash ^ wordAt(rdram, overlay.info.base + offset)) * 0x100000001B3ull;
++        return hash == overlay.info.textHash;
++    }
++}
++
++void registerPs2Overlay(const PS2Overlay &overlay)
++{
++    Loaded loaded{overlay, {}};
++    loaded.functions.resize(overlay.textSize / 4u, nullptr);
++    for (const PS2OverlayEntry &entry : overlay.entries)
++        if (entry.address >= overlay.base && entry.address - overlay.base < overlay.textSize)
++            loaded.functions[(entry.address - overlay.base) / 4u] = entry.function;
++    overlays().push_back(std::move(loaded));
++}
++
++PS2Runtime::RecompiledFunction findPs2OverlayFunction(const uint8_t *rdram, uint32_t address)
++{
++    // Only the game thread looks functions up.
++    static const Loaded *current = nullptr;
++    const auto covers = [&](const Loaded &overlay)
++    { return address >= overlay.info.base && address - overlay.info.base < overlay.info.textSize; };
++
++    if (!rdram || (address & 3u) != 0u)
++        return nullptr;
++    if (!current || !covers(*current) || !probesMatch(*current, rdram))
++    {
++        const Loaded *found = nullptr;
++        for (const Loaded &overlay : overlays())
++            if (covers(overlay) && probesMatch(overlay, rdram) && textMatches(overlay, rdram))
++            {
++                found = &overlay;
++                break;
++            }
++        if (!found)
++            return nullptr;
++        if (found != current)
++            std::cerr << "[overlay] " << found->info.name << " is in memory" << std::endl;
++        current = found;
++    }
++    return current->functions[(address - current->info.base) / 4u];
++}
+\ No newline at end of file
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 8590f14..adfc68b 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -1,5 +1,12 @@
+ #include "runtime/ps2_pad.h"
++#include "runtime/ps2_host_settings.h"
+ #include "ps2_host_backend.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace
+@@ -7,119 +14,130 @@ namespace
+     constexpr uint8_t kPadAnalogMarker = 0x73;
+     constexpr uint8_t kPadStickCenter = 0x80;
+ 
+-    constexpr uint16_t PAD_LEFT = 0x0080u;
+-    constexpr uint16_t PAD_DOWN = 0x0040u;
+-    constexpr uint16_t PAD_RIGHT = 0x0020u;
+-    constexpr uint16_t PAD_UP = 0x0010u;
+-    constexpr uint16_t PAD_START = 0x0008u;
+-    constexpr uint16_t PAD_R3 = 0x0004u;
+-    constexpr uint16_t PAD_L3 = 0x0002u;
+-    constexpr uint16_t PAD_SELECT = 0x0001u;
+-    constexpr uint16_t PAD_SQUARE = 0x8000u;
+-    constexpr uint16_t PAD_CROSS = 0x4000u;
+-    constexpr uint16_t PAD_CIRCLE = 0x2000u;
+-    constexpr uint16_t PAD_TRIANGLE = 0x1000u;
+-    constexpr uint16_t PAD_R1 = 0x0800u;
+-    constexpr uint16_t PAD_L1 = 0x0400u;
+-    constexpr uint16_t PAD_R2 = 0x0200u;
+-    constexpr uint16_t PAD_L2 = 0x0100u;
++    // Where the DualShock 2 report keeps the pressure of each button; select, start and the stick buttons have none.
++    constexpr int kPressureAt[ps2x::PadButtonCount] = {-1, -1, -1, -1, 10, 8, 11, 9, 18, 19, 16, 17, 12, 13, 14, 15};
++
++    uint8_t stickByte(float value, float deadZone)
++    {
++        const float magnitude = std::min(std::fabs(value), 1.0f);
++        if (magnitude <= deadZone)
++            return kPadStickCenter;
++        const float scaled = std::copysign((magnitude - deadZone) / (1.0f - deadZone), value);
++        return static_cast<uint8_t>(std::lround((scaled + 1.0f) * 127.5f));
++    }
++
++    // The connected controllers, in the order they were plugged in.
++    int connectedGamepad(int index)
++    {
++        for (int pad = 0; index >= 0 && pad < 4; ++pad)
++            if (ps2x::padReady(pad) && index-- == 0)
++                return pad;
++        return -1;
++    }
++
++    bool anythingHeld(const uint8_t *data)
++    {
++        return data[2] != 0xFF || data[3] != 0xFF;
++    }
+ }
+ 
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++void ps2x::buildPadReport(const HostSettings &settings, const PadSource &source, uint8_t *data)
+ {
+-    if (!data || size < 32)
+-        return false;
+-
+     std::memset(data, 0, 32);
+     data[0] = 0x01;
+     data[1] = kPadAnalogMarker;
+-    data[2] = 0xFF;
+-    data[3] = 0xFF;
+-    data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+ 
+-    uint16_t btns = 0xFFFFu;
+-    constexpr int kGamepad = 0;
+-    const bool useGamepad = IsGamepadAvailable(kGamepad);
+-    auto clearBit = [&btns](uint16_t mask)
+-    { btns &= ~mask; };
++    uint16_t buttons = 0xFFFFu;
++    const auto press = [&](int button, uint8_t pressure)
++    {
++        buttons &= static_cast<uint16_t>(~(1u << button));
++        if (kPressureAt[button] >= 0)
++            data[kPressureAt[button]] = std::max(data[kPressureAt[button]], pressure);
++    };
++
++    for (int button = 0; button < PadButtonCount; ++button)
++    {
++        for (const int key : settings.keys[button])
++            if (key != 0 && source.keyDown && source.keyDown(key))
++                press(button, 0xFF);
++
++        const int hostButton = settings.buttons[button];
++        if (hostButton == 0 || !source.buttonDown || !source.buttonDown(hostButton))
++            continue;
++        const int trigger = hostButton == GAMEPAD_BUTTON_LEFT_TRIGGER_2 ? 4 : hostButton == GAMEPAD_BUTTON_RIGHT_TRIGGER_2 ? 5 : -1;
++        if (trigger >= 0 && settings.triggersAsPedals)
++            continue;
++        // What the player squeezes is what the game reads, whichever PS2 button the trigger stands for.
++        const float travel = trigger >= 0 ? (std::clamp(source.axes[trigger], -1.0f, 1.0f) + 1.0f) * 0.5f : 1.0f;
++        press(button, static_cast<uint8_t>(std::max(1L, std::lround(travel * 255.0f))));
++    }
+ 
+-    if (useGamepad)
++    if (settings.triggersAsPedals && source.buttonDown)
+     {
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
+-            clearBit(PAD_UP);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+-            clearBit(PAD_DOWN);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
+-            clearBit(PAD_LEFT);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
+-            clearBit(PAD_RIGHT);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+-            clearBit(PAD_CROSS);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+-            clearBit(PAD_CIRCLE);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
+-            clearBit(PAD_SQUARE);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
+-            clearBit(PAD_TRIANGLE);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
+-            clearBit(PAD_L1);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
+-            clearBit(PAD_R1);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
+-            clearBit(PAD_L2);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
+-            clearBit(PAD_R2);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
+-            clearBit(PAD_START);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
+-            clearBit(PAD_SELECT);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
+-            clearBit(PAD_L3);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
+-            clearBit(PAD_R3);
+-
+-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
+-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
+-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
+-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+-        data[6] = static_cast<uint8_t>(128 + lx * 127);
+-        data[7] = static_cast<uint8_t>(128 + ly * 127);
+-        data[4] = static_cast<uint8_t>(128 + rx * 127);
+-        data[5] = static_cast<uint8_t>(128 + ry * 127);
++        const auto pedal = [&](int axis, int button)
++        {
++            const float travel = (std::clamp(source.axes[axis], -1.0f, 1.0f) + 1.0f) * 0.5f;
++            if (travel > 0.05f)
++                press(button, static_cast<uint8_t>(std::max(1L, std::lround(travel * 255.0f))));
++        };
++        pedal(4, PadSquare);
++        pedal(5, PadCross);
+     }
+-    else
++
++    data[2] = static_cast<uint8_t>(buttons & 0xFF);
++    data[3] = static_cast<uint8_t>(buttons >> 8);
++    data[4] = stickByte(source.axes[2], settings.deadZone);
++    data[5] = stickByte(source.axes[3], settings.deadZone);
++    data[6] = stickByte(source.axes[0], settings.deadZone);
++    data[7] = stickByte(source.axes[1], settings.deadZone);
++}
++
++bool ps2x::padConnected(int player)
++{
++    const PadRoute route = padRoute(hostSettings(), player);
++    return route.keyboard || connectedGamepad(route.controller) >= 0;
++}
++
++bool PSPadBackend::readState(int port, int slot, uint8_t *data, size_t size)
++{
++    const int player = ps2x::padPlayer(port, slot);
++    if (!data || size < 32 || player < 0)
++        return false;
++
++    ps2x::PadSource source;
++    const ps2x::PadRoute route = ps2x::padRoute(ps2x::hostSettings(), player);
++    if (route.keyboard)
++        source.keyDown = [](int key)
++        { return IsKeyDown(key); };
++    const int pad = connectedGamepad(route.controller);
++    if (pad >= 0)
+     {
+-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+-            clearBit(PAD_UP);
+-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
+-            clearBit(PAD_DOWN);
+-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
+-            clearBit(PAD_LEFT);
+-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
+-            clearBit(PAD_RIGHT);
+-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
+-            clearBit(PAD_CROSS);
+-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
+-            clearBit(PAD_CIRCLE);
+-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+-            clearBit(PAD_SQUARE);
+-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+-            clearBit(PAD_TRIANGLE);
+-        if (IsKeyDown(KEY_Q))
+-            clearBit(PAD_L1);
+-        if (IsKeyDown(KEY_E))
+-            clearBit(PAD_R1);
+-        if (IsKeyDown(KEY_LEFT_SHIFT))
+-            clearBit(PAD_L2);
+-        if (IsKeyDown(KEY_RIGHT_SHIFT))
+-            clearBit(PAD_R2);
+-        if (IsKeyDown(KEY_ENTER))
+-            clearBit(PAD_START);
+-        if (IsKeyDown(KEY_TAB))
+-            clearBit(PAD_SELECT);
++        source.buttonDown = [pad](int button)
++        { return ps2x::padButtonDown(pad, button); };
++        for (int axis = 0; axis < 6; ++axis)
++            source.axes[axis] = ps2x::padAxis(pad, axis);
+     }
++    ps2x::HostSettings settings = ps2x::hostSettings();
++    settings.keys = route.keys;
++    ps2x::buildPadReport(settings, source, data);
+ 
+-    data[2] = static_cast<uint8_t>(btns & 0xFF);
+-    data[3] = static_cast<uint8_t>(btns >> 8);
++    // The button that closes the menu must not reach the game: wait until everything has been let go.
++    static std::atomic<bool> waitForRelease[ps2x::kPadPlayers];
++    std::atomic<bool> &waiting = waitForRelease[player];
++    if (ps2x::guestPaused())
++        waiting = true;
++    else if (waiting && !anythingHeld(data))
++        waiting = false;
++    if (waiting)
++    {
++        ps2x::PadSource nothing;
++        ps2x::buildPadReport(ps2x::hostSettings(), nothing, data);
++    }
++
++    static const bool s_log = std::getenv("PS2X_PAD_LOG") != nullptr;
++    static std::atomic<uint32_t> s_given[ps2x::kPadPlayers];
++    const uint32_t given = 1u << 16u | static_cast<uint32_t>(data[2]) << 8u | data[3];
++    if (s_log && s_given[player].exchange(given) != given)
++        std::fprintf(stderr, "[pad] the game reads %02x %02x for player %d%s\n", data[2], data[3], player + 1, waiting ? ", waiting for release" : "");
+     return true;
+-}
++}
+\ No newline at end of file
+diff --git a/ps2xRuntime/src/lib/ps2_settings_menu.cpp b/ps2xRuntime/src/lib/ps2_settings_menu.cpp
+new file mode 100644
+index 0000000..d0cb3bf
+--- /dev/null
++++ b/ps2xRuntime/src/lib/ps2_settings_menu.cpp
+@@ -0,0 +1,460 @@
++#include "ps2_settings_menu.h"
++
++#include "ps2_runtime.h"
++#include "runtime/ps2_host_settings.h"
++#include "imgui.h"
++#include "raylib.h"
++#include "rlImGui.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <functional>
++#include <string>
++#include <vector>
++
++using namespace ps2x;
++
++namespace
++{
++    struct Row
++    {
++        std::string label;
++        std::string value;
++        std::function<void(int)> change; // -1 or +1
++        std::function<void()> enter;
++        std::string help;
++    };
++
++    const char *const kPs2Names[PadButtonCount] = {
++        "Select", "L3", "R3", "Start", "Arriba", "Derecha", "Abajo", "Izquierda",
++        "L2", "R2", "L1", "R1", "Triángulo", "Círculo", "Cruz", "Cuadrado"};
++    // The order of the lists on screen.
++    constexpr int kListOrder[PadButtonCount] = {
++        PadCross, PadSquare, PadCircle, PadTriangle, PadUp, PadDown, PadLeft, PadRight,
++        PadL1, PadR1, PadL2, PadR2, PadStart, PadSelect, PadL3, PadR3};
++
++    std::string keyName(int key)
++    {
++        if (key == 0)
++            return "";
++        if ((key >= KEY_A && key <= KEY_Z) || (key >= KEY_ZERO && key <= KEY_NINE))
++            return std::string(1, static_cast<char>(key));
++        if (key >= KEY_KP_0 && key <= KEY_KP_9)
++            return "Num " + std::to_string(key - KEY_KP_0);
++        if (key >= KEY_F1 && key <= KEY_F12)
++            return "F" + std::to_string(key - KEY_F1 + 1);
++        switch (key)
++        {
++        case KEY_SPACE: return "Espacio";
++        case KEY_ENTER: return "Intro";
++        case KEY_TAB: return "Tab";
++        case KEY_BACKSPACE: return "Retroceso";
++        case KEY_INSERT: return "Insert";
++        case KEY_DELETE: return "Supr";
++        case KEY_HOME: return "Inicio";
++        case KEY_END: return "Fin";
++        case KEY_PAGE_UP: return "RePág";
++        case KEY_PAGE_DOWN: return "AvPág";
++        case KEY_UP: return "Flecha arriba";
++        case KEY_DOWN: return "Flecha abajo";
++        case KEY_LEFT: return "Flecha izquierda";
++        case KEY_RIGHT: return "Flecha derecha";
++        case KEY_LEFT_SHIFT: return "Mayús izquierda";
++        case KEY_RIGHT_SHIFT: return "Mayús derecha";
++        case KEY_LEFT_CONTROL: return "Ctrl izquierda";
++        case KEY_RIGHT_CONTROL: return "Ctrl derecha";
++        case KEY_LEFT_ALT: return "Alt";
++        case KEY_RIGHT_ALT: return "Alt Gr";
++        case KEY_KP_ENTER: return "Num Intro";
++        case KEY_KP_ADD: return "Num +";
++        case KEY_KP_SUBTRACT: return "Num -";
++        case KEY_KP_MULTIPLY: return "Num *";
++        case KEY_KP_DIVIDE: return "Num /";
++        case KEY_KP_DECIMAL: return "Num .";
++        default: return "Tecla " + std::to_string(key);
++        }
++    }
++
++    const char *buttonName(int button)
++    {
++        switch (button)
++        {
++        case GAMEPAD_BUTTON_LEFT_FACE_UP: return "Cruceta arriba";
++        case GAMEPAD_BUTTON_LEFT_FACE_RIGHT: return "Cruceta derecha";
++        case GAMEPAD_BUTTON_LEFT_FACE_DOWN: return "Cruceta abajo";
++        case GAMEPAD_BUTTON_LEFT_FACE_LEFT: return "Cruceta izquierda";
++        case GAMEPAD_BUTTON_RIGHT_FACE_UP: return "Y / Triángulo";
++        case GAMEPAD_BUTTON_RIGHT_FACE_RIGHT: return "B / Círculo";
++        case GAMEPAD_BUTTON_RIGHT_FACE_DOWN: return "A / Cruz";
++        case GAMEPAD_BUTTON_RIGHT_FACE_LEFT: return "X / Cuadrado";
++        case GAMEPAD_BUTTON_LEFT_TRIGGER_1: return "LB / L1";
++        case GAMEPAD_BUTTON_LEFT_TRIGGER_2: return "LT / L2";
++        case GAMEPAD_BUTTON_RIGHT_TRIGGER_1: return "RB / R1";
++        case GAMEPAD_BUTTON_RIGHT_TRIGGER_2: return "RT / R2";
++        case GAMEPAD_BUTTON_MIDDLE_LEFT: return "View / Select";
++        case GAMEPAD_BUTTON_MIDDLE: return "Guía";
++        case GAMEPAD_BUTTON_MIDDLE_RIGHT: return "Menú / Start";
++        case GAMEPAD_BUTTON_LEFT_THUMB: return "Palanca izquierda";
++        case GAMEPAD_BUTTON_RIGHT_THUMB: return "Palanca derecha";
++        default: return "-";
++        }
++    }
++
++    bool anyPadPressed(int button)
++    {
++        for (int pad = 0; pad < 4; ++pad)
++            if (padButtonPressed(pad, button))
++                return true;
++        return false;
++    }
++
++    // The guide button rarely reaches programs on Windows, so View and Menu together open the settings too.
++    bool opensWithPad()
++    {
++        for (int pad = 0; pad < 4; ++pad)
++            if (padReady(pad) &&
++                (padButtonPressed(pad, GAMEPAD_BUTTON_MIDDLE) ||
++                 (padButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_LEFT) && padButtonPressed(pad, GAMEPAD_BUTTON_MIDDLE_RIGHT)) ||
++                 (padButtonDown(pad, GAMEPAD_BUTTON_MIDDLE_RIGHT) && padButtonPressed(pad, GAMEPAD_BUTTON_MIDDLE_LEFT))))
++                return true;
++        return false;
++    }
++
++    bool keyRepeated(int key) { return IsKeyPressed(key) || IsKeyPressedRepeat(key); }
++    std::string yesNo(bool value) { return value ? "Sí" : "No"; }
++
++    Row toggle(const char *label, bool &value, const char *help = "")
++    {
++        const auto flip = [&value]
++        { value = !value; };
++        return {label, yesNo(value), [flip](int)
++                { flip(); },
++                flip, help};
++    }
++
++    template <typename Enum>
++    Row choice(const char *label, Enum &value, std::initializer_list<const char *> names, const char *help = "")
++    {
++        const int count = static_cast<int>(names.size());
++        const auto step = [&value, count](int by)
++        { value = static_cast<Enum>((static_cast<int>(value) + by + count) % count); };
++        return {label, names.begin()[static_cast<int>(value)], step, [step]
++                { step(1); },
++                help};
++    }
++}
++
++void PS2SettingsMenu::initialize()
++{
++    // The default ImGui font is tiny and has no hinting at larger sizes.
++    for (const char *file : {"C:/Windows/Fonts/segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"})
++        if (!m_font && FileExists(file))
++            m_font = ImGui::GetIO().Fonts->AddFontFromFileTTF(file, 24.0f);
++    ImGui::GetIO().IniFilename = nullptr;
++}
++
++void PS2SettingsMenu::open(Page page)
++{
++    m_page = page;
++    m_selected = 0;
++    m_visible = true;
++    setGuestPaused(true);
++}
++
++void PS2SettingsMenu::close()
++{
++    m_visible = false;
++    m_capture = -1;
++    saveHostSettings();
++    setGuestPaused(false);
++}
++
++void PS2SettingsMenu::draw(PS2Runtime &runtime)
++{
++    HostSettings &s = hostSettings();
++    if (!m_visible)
++    {
++        if (IsKeyPressed(KEY_ESCAPE) || opensWithPad() || takeSettingsMenuRequest())
++            open(Page::Main);
++        return;
++    }
++
++    // A button waiting for its new key: the next one pressed is taken.
++    if (m_capture >= 0)
++    {
++        if (m_page == Page::Keys)
++        {
++            const int key = GetKeyPressed();
++            if (key == KEY_ESCAPE)
++                m_capture = -1;
++            else if (key != 0 && key != KEY_F1 && key != KEY_F11)
++            {
++                for (auto &keys : s.keys)
++                    for (int &other : keys)
++                        if (other == key)
++                            other = 0;
++                s.keys[m_capture] = {key, 0};
++                m_capture = -1;
++            }
++        }
++        else
++        {
++            if (IsKeyPressed(KEY_ESCAPE))
++                m_capture = -1;
++            for (int button = GAMEPAD_BUTTON_LEFT_FACE_UP; m_capture >= 0 && button <= GAMEPAD_BUTTON_RIGHT_THUMB; ++button)
++            {
++                if (button == GAMEPAD_BUTTON_MIDDLE || !anyPadPressed(button))
++                    continue;
++                // Whoever had it gets this one's old button, so none is lost.
++                for (int &other : s.buttons)
++                    if (other == button)
++                        other = s.buttons[m_capture];
++                s.buttons[m_capture] = button;
++                m_capture = -1;
++            }
++        }
++        if (m_capture < 0)
++            return; // that press must not also move the selection
++    }
++
++    std::vector<Row> rows;
++    const char *title = "Ajustes";
++    Page back = Page::Main;
++    const auto go = [this](Page page)
++    { return [this, page]
++      { open(page); }; };
++    switch (m_page)
++    {
++    case Page::Main:
++        title = "Pausa";
++        rows.push_back({"Volver al juego", "", nullptr, [this]
++                        { close(); }, ""});
++        rows.push_back({"Imagen", "", nullptr, go(Page::Picture), ""});
++        rows.push_back({"Sonido", "", nullptr, go(Page::Sound), ""});
++        rows.push_back({"Controles", "", nullptr, go(Page::Controls), ""});
++        rows.push_back({"Salir del juego", "", nullptr, [&runtime]
++                        { saveHostSettings(); runtime.requestStop(); },
++                        "Lo que no hayas guardado en la tarjeta de memoria se pierde."});
++        break;
++    case Page::Picture:
++    {
++        title = "Imagen";
++        rows.push_back(toggle("Pantalla completa", s.fullscreen, "También con F11."));
++        static const int heights[] = {0, 480, 720, 960, 1080, 1440};
++        const auto size = [&s](int by)
++        {
++            const int count = static_cast<int>(std::size(heights));
++            int at = 0;
++            for (int i = 0; i < count; ++i)
++                if (heights[i] == s.windowHeight)
++                    at = i;
++            s.windowHeight = heights[(at + by + count) % count];
++        };
++        rows.push_back({"Tamaño de la ventana", s.windowHeight == 0 ? "Normal" : std::to_string(windowWidth(s, s.windowHeight)) + " x " + std::to_string(s.windowHeight),
++                        size, [size]
++                        { size(1); },
++                        "Solo cuenta sin pantalla completa."});
++        const auto named = [](const char *label, auto &value, const char *help)
++        {
++            return Row{label, settingName(value), [&value](int by) { stepSetting(value, by); }, [&value] { stepSetting(value, 1); }, help};
++        };
++        rows.push_back(named("Forma de la imagen", s.aspect, "16:9 real usa el modo panorámico del propio juego. Al llenar la pantalla, la imagen se estira."));
++        rows.push_back({"Detalle 3D", detailName(s), [&s](int by) { stepDetail(s, by); }, [&s] { stepDetail(s, 1); },
++                        "Resolución a la que la tarjeta gráfica dibuja la escena. Si va lento, bájalo."});
++        rows.push_back({"Filtrado de texturas", anisotropyName(s), [&s](int by) { stepAnisotropy(s, by); }, [&s] { stepAnisotropy(s, 1); },
++                        "Aclara el asfalto y los carteles vistos de lado."});
++        rows.push_back(toggle("Texturas HD", s.replaceTextures, "Con detalle 2x o más: usa los PNG que haya en la carpeta «texturas», junto al juego."));
++        rows.push_back(toggle("Guardar las originales", s.saveTextures, "Con detalle 2x o más: copia a «texturas/volcado» las que vayan saliendo, para retocarlas."));
++        rows.push_back(named("Nitidez", s.filter, ""));
++        rows.push_back(named("Efectos", s.effect, "Se aplican a la imagen ya terminada, marcadores incluidos."));
++        rows.push_back(toggle("Mostrar velocidad", s.showFps, "50 es la velocidad completa del juego."));
++        break;
++    }
++    case Page::Sound:
++    {
++        title = "Sonido";
++        const auto volume = [&s](int by)
++        { s.volume = std::clamp(s.volume + by * 5, 0, 100); };
++        rows.push_back({"Volumen", std::to_string(s.volume) + " %", volume, nullptr, ""});
++        rows.push_back(toggle("Silencio al cambiar de ventana", s.muteUnfocused));
++        rows.push_back(toggle("Pausa al cambiar de ventana", s.pauseUnfocused));
++        break;
++    }
++    case Page::Controls:
++    {
++        title = "Controles";
++        std::string pad;
++        for (int i = 0; i < 4 && pad.empty(); ++i)
++            if (padReady(i))
++                pad = padName(i);
++        rows.push_back({"Teclas", "", nullptr, go(Page::Keys), ""});
++        rows.push_back({"Botones del mando", pad.empty() ? "Sin mando" : pad, nullptr, go(Page::Buttons), "Puedes conectar el mando en cualquier momento."});
++        rows.push_back(toggle("Gatillos para acelerar y frenar", s.triggersAsPedals, "El derecho acelera (Cruz) y el izquierdo frena (Cuadrado), según lo que aprietes."));
++        rows.push_back({"Jugador 1", s.firstPlayerController ? "Teclado y mando" : "Solo teclado", [&s](int)
++                        { s.firstPlayerController = !s.firstPlayerController; },
++                        [&s]
++                        { s.firstPlayerController = !s.firstPlayerController; },
++                        "Con «Solo teclado», el primer mando pasa al siguiente jugador que use mando."});
++        for (int i = 0; i < kPadPlayers - 1; ++i)
++        {
++            const PadDevice device = s.otherPlayers[i];
++            rows.push_back(choice(("Jugador " + std::to_string(i + 2)).c_str(), s.otherPlayers[i], {"Mando", "Teclado I J K L", "Teclado numérico"},
++                                  device == PadDevice::KeysIJKL     ? "I J K L para moverse, N Cruz, B Cuadrado, M Círculo, H Triángulo, P Start."
++                                  : device == PadDevice::KeysNumpad ? "8 4 5 6 para moverse, 0 Cruz, punto Cuadrado, 3 Círculo, 1 Triángulo, + Start."
++                                  : padConnected(i + 1)             ? "Su mando está conectado."
++                                                                    : "Falta conectar un mando para este jugador."));
++        }
++        rows.push_back(toggle("Vibración", s.vibration));
++        const auto zone = [&s](int by)
++        { s.deadZone = std::clamp(std::round(s.deadZone * 20.0f + by) / 20.0f, 0.0f, 0.5f); };
++        rows.push_back({"Zona muerta de las palancas", std::to_string(static_cast<int>(std::lround(s.deadZone * 100.0f))) + " %", zone, nullptr,
++                        "Súbela si la moto gira sola."});
++        break;
++    }
++    case Page::Keys:
++    case Page::Buttons:
++        title = m_page == Page::Keys ? "Teclas" : "Botones del mando";
++        back = Page::Controls;
++        for (const int button : kListOrder)
++        {
++            std::string value;
++            if (m_capture == button)
++                value = m_page == Page::Keys ? "Pulsa una tecla..." : "Pulsa un botón...";
++            else if (m_page == Page::Buttons)
++                value = buttonName(s.buttons[button]);
++            else
++            {
++                value = keyName(s.keys[button][0]);
++                const std::string second = keyName(s.keys[button][1]);
++                if (!value.empty() && !second.empty())
++                    value += " o ";
++                value += second;
++                if (value.empty())
++                    value = "-";
++            }
++            rows.push_back({kPs2Names[button], value, nullptr, [this, button]
++                            { m_capture = button; }, "Intro para cambiarlo, Esc para dejarlo como está."});
++        }
++        rows.push_back({"Dejar como al principio", "", nullptr, [&s, this]
++                        {
++                            if (m_page == Page::Keys)
++                                s.keys = HostSettings::defaultKeys();
++                            else
++                                s.buttons = HostSettings::defaultButtons(); },
++                        ""});
++        break;
++    }
++
++    const int count = static_cast<int>(rows.size());
++    int vertical = 0, horizontal = 0;
++    bool enter = false, leave = false;
++    if (m_capture < 0)
++    {
++        float stickX = 0.0f, stickY = 0.0f;
++        for (int pad = 0; pad < 4; ++pad)
++            if (padReady(pad))
++            {
++                stickX += padAxis(pad, GAMEPAD_AXIS_LEFT_X);
++                stickY += padAxis(pad, GAMEPAD_AXIS_LEFT_Y);
++            }
++        m_stickRepeat -= GetFrameTime();
++        if (std::fabs(stickX) < 0.5f && std::fabs(stickY) < 0.5f)
++            m_stickRepeat = 0.0f;
++        else if (m_stickRepeat <= 0.0f)
++        {
++            m_stickRepeat = 0.22f;
++            if (std::fabs(stickY) >= std::fabs(stickX))
++                vertical = stickY > 0.0f ? 1 : -1;
++            else
++                horizontal = stickX > 0.0f ? 1 : -1;
++        }
++        vertical += (keyRepeated(KEY_DOWN) || anyPadPressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN)) - (keyRepeated(KEY_UP) || anyPadPressed(GAMEPAD_BUTTON_LEFT_FACE_UP));
++        horizontal += (keyRepeated(KEY_RIGHT) || anyPadPressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT)) - (keyRepeated(KEY_LEFT) || anyPadPressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT));
++        enter = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_SPACE) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
++        leave = IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_BACKSPACE) || anyPadPressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT) || anyPadPressed(GAMEPAD_BUTTON_MIDDLE);
++    }
++    m_selected = (std::clamp(m_selected, 0, count - 1) + std::clamp(vertical, -1, 1) + count) % count;
++
++    rlImGuiBegin();
++    const float width = static_cast<float>(GetScreenWidth()), height = static_cast<float>(GetScreenHeight());
++    const float text = std::max(13.0f, std::min(height, width * 0.75f) / 30.0f);
++    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2(width, height), IM_COL32(0, 0, 0, 150));
++    ImGui::PushFont(static_cast<ImFont *>(m_font), text);
++    const float panel = std::min(width * 0.94f, text * 30.0f);
++    ImGui::SetNextWindowPos(ImVec2(width * 0.5f, height * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
++    ImGui::SetNextWindowSize(ImVec2(panel, 0.0f));
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(text, text * 0.8f));
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, text * 0.3f);
++    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(text * 0.4f, 0.0f));
++    ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(16, 18, 24, 240));
++    int clicked = -1, clickSide = 0;
++    if (ImGui::Begin("##ajustes", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_AlwaysAutoResize))
++    {
++        ImGui::PushFont(static_cast<ImFont *>(m_font), text * 1.4f);
++        ImGui::TextUnformatted(title);
++        ImGui::PopFont();
++        ImGui::Dummy(ImVec2(0.0f, text * 0.4f));
++
++        const float rowHeight = text * 1.45f, rowWidth = ImGui::GetContentRegionAvail().x;
++        const Vector2 moved = GetMouseDelta();
++        ImDrawList *list = ImGui::GetWindowDrawList();
++        for (int i = 0; i < count; ++i)
++        {
++            const ImVec2 at = ImGui::GetCursorScreenPos();
++            ImGui::PushID(i);
++            ImGui::InvisibleButton("fila", ImVec2(rowWidth, rowHeight));
++            ImGui::PopID();
++            if (ImGui::IsItemHovered() && m_capture < 0)
++            {
++                if (moved.x != 0.0f || moved.y != 0.0f)
++                    m_selected = i;
++                if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
++                {
++                    clicked = i;
++                    clickSide = ImGui::GetMousePos().x < at.x + rowWidth * 0.75f ? -1 : 1;
++                }
++            }
++            const bool selected = i == m_selected;
++            if (selected)
++                list->AddRectFilled(at, ImVec2(at.x + rowWidth, at.y + rowHeight), IM_COL32(196, 32, 38, 255), text * 0.2f);
++            const ImU32 color = selected ? IM_COL32_WHITE : IM_COL32(205, 208, 215, 255);
++            const float y = at.y + (rowHeight - text) * 0.5f;
++            list->AddText(ImVec2(at.x + text * 0.5f, y), color, rows[i].label.c_str());
++            const std::string value = selected && rows[i].change ? "<  " + rows[i].value + "  >" : rows[i].value;
++            const float valueWidth = ImGui::CalcTextSize(value.c_str()).x;
++            list->AddText(ImVec2(at.x + rowWidth - text * 0.5f - valueWidth, y), color, value.c_str());
++        }
++        ImGui::Dummy(ImVec2(0.0f, text * 0.4f));
++        const std::string &help = rows[m_selected].help;
++        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(150, 155, 165, 255));
++        ImGui::TextWrapped("%s", help.empty() ? "Flechas o cruceta para moverte, Intro o Cruz para elegir, Esc o Círculo para volver." : help.c_str());
++        ImGui::PopStyleColor();
++    }
++    ImGui::End();
++    ImGui::PopStyleColor();
++    ImGui::PopStyleVar(3);
++    ImGui::PopFont();
++    rlImGuiEnd();
++
++    if (clicked >= 0)
++    {
++        m_selected = clicked;
++        if (rows[clicked].change)
++            horizontal = clickSide;
++        else
++            enter = true;
++    }
++    const Row &row = rows[m_selected];
++    if (leave)
++    {
++        if (m_page == Page::Main)
++            close();
++        else
++            open(back);
++    }
++    else if (horizontal != 0 && row.change)
++        row.change(horizontal > 0 ? 1 : -1);
++    else if (enter && row.enter)
++        row.enter();
++}
+\ No newline at end of file
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index a3280a8..087bf57 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -81,6 +81,69 @@ namespace
+         return 0u;
+     }
+ 
++    // One UNPACK vector as the four fields it writes; fields past the format's components are zero here.
++    template <uint32_t Vl, uint32_t Components>
++    __m128i unpackVector(const uint8_t *source, bool zeroExtend)
++    {
++        if constexpr (Vl == 0u)
++        {
++            if constexpr (Components == 4u)
++                return _mm_loadu_si128(reinterpret_cast<const __m128i *>(source));
++            int32_t word = 0;
++            std::memcpy(&word, source, sizeof(word));
++            if constexpr (Components == 1u)
++                return _mm_set1_epi32(word);
++            __m128i value = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(source));
++            if constexpr (Components == 3u)
++            {
++                std::memcpy(&word, source + 8, sizeof(word));
++                value = _mm_insert_epi32(value, word, 2);
++            }
++            return value;
++        }
++        else
++        {
++            uint64_t raw = 0u;
++            std::memcpy(&raw, source, Components * (Vl == 1u ? 2u : 1u));
++            __m128i value = _mm_cvtsi64_si128(static_cast<long long>(raw));
++            if constexpr (Vl == 1u)
++                value = zeroExtend ? _mm_cvtepu16_epi32(value) : _mm_cvtepi16_epi32(value);
++            else
++                value = zeroExtend ? _mm_cvtepu8_epi32(value) : _mm_cvtepi8_epi32(value);
++            return Components == 1u ? _mm_shuffle_epi32(value, 0) : value;
++        }
++    }
++
++    // UNPACK without mask, row addition or fill writes, which is nearly all of them. `skip` vectors are left
++    // alone after every `run` written (STCYCL with CL > WL).
++    template <uint32_t Vl, uint32_t Components>
++    void unpackPlain(uint8_t *memory, uint32_t address, uint32_t run, uint32_t skip, const uint8_t *source, uint32_t count, bool zeroExtend)
++    {
++        constexpr uint32_t kBytes = Components * (4u >> Vl);
++        const __m128i kept = Components == 2u ? _mm_set_epi32(-1, -1, 0, 0) : _mm_set_epi32(-1, 0, 0, 0);
++        uint32_t left = run;
++        for (uint32_t i = 0; i < count; ++i, source += kBytes)
++        {
++            __m128i *dest = reinterpret_cast<__m128i *>(memory + (address & 0x3FFu) * 16u);
++            __m128i value = unpackVector<Vl, Components>(source, zeroExtend);
++            if constexpr (Components == 2u || Components == 3u)
++                value = _mm_or_si128(_mm_andnot_si128(kept, value), _mm_and_si128(kept, _mm_loadu_si128(dest)));
++            _mm_storeu_si128(dest, value);
++            ++address;
++            if (--left == 0u)
++            {
++                left = run;
++                address += skip;
++            }
++        }
++    }
++
++    using UnpackPlainFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, const uint8_t *, uint32_t, bool);
++    constexpr UnpackPlainFn kUnpackPlain[3][4] = {
++        {unpackPlain<0, 1>, unpackPlain<0, 2>, unpackPlain<0, 3>, unpackPlain<0, 4>},
++        {unpackPlain<1, 1>, unpackPlain<1, 2>, unpackPlain<1, 3>, unpackPlain<1, 4>},
++        {unpackPlain<2, 1>, unpackPlain<2, 2>, unpackPlain<2, 3>, unpackPlain<2, 4>}};
++
+     void uploadMicroMemory(uint8_t *micro, uint32_t microSize, uint32_t address,
+                            const uint8_t *data, uint32_t size)
+     {
+@@ -304,7 +367,50 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+     if (sizeBytes == 0u)
+         return;
+ 
++    if (m_vif1InterruptStalled)
++    {
++        m_vif1StalledData.insert(m_vif1StalledData.end(), data, data + sizeBytes);
++        return;
++    }
++
++    const uint32_t consumed = runVif1Data(data, sizeBytes);
++    if (m_vif1InterruptStalled)
++    {
++        m_vif1StalledData.assign(data + consumed, data + sizeBytes);
++        m_vif1StalledPos = 0u;
++    }
++}
++
++void PS2Memory::resumeVif1AfterInterrupt()
++{
++    if (!m_vif1InterruptStalled)
++        return;
++
++    m_vif1InterruptStalled = false;
++    const uint32_t remaining = static_cast<uint32_t>(m_vif1StalledData.size() - m_vif1StalledPos);
++    m_vif1StalledPos += runVif1Data(m_vif1StalledData.data() + m_vif1StalledPos, remaining);
++    if (m_vif1InterruptStalled)
++        return;
++
++    m_vif1StalledData.clear();
++    m_vif1StalledPos = 0u;
++    if (m_gifArbiter)
++        m_gifArbiter->drain();
++    if (m_vif1DmaWaiting)
++        completeVif1Dma();
++}
++
++// Returns the bytes consumed: all of them unless a VIFcode with the interrupt bit stalled VIF1.
++uint32_t PS2Memory::runVif1Data(const uint8_t *data, uint32_t sizeBytes)
++{
+     uint32_t pos = 0;
++    bool interruptRaised = false;
++    auto stallForInterrupt = [&]
++    {
++        vif1_regs.stat |= (1u << 10) | (1u << 11); // VIS, INT
++        m_vif1InterruptStalled = true;
++        m_vif1InterruptPending = true;
++    };
+ 
+     while (pos + 4 <= sizeBytes)
+     {
+@@ -335,6 +441,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             continue;
+         }
+ 
++        // The VIFcode that carried the interrupt bit has finished; nothing after it runs until FBRST.STC.
++        if (interruptRaised)
++        {
++            stallForInterrupt();
++            return pos;
++        }
++
+         uint32_t cmd;
+         memcpy(&cmd, data + pos, 4);
+         pos += 4;
+@@ -348,7 +461,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+         vif1_regs.code = cmd;
+         vif1_regs.num = num;
+         if (irq)
++        {
+             vif1_regs.stat |= (1u << 11); // INT
++            interruptRaised = m_vif1InterruptHandled && (vif1_regs.err & 1u) == 0u; // ERR.MII masks it
++        }
+ 
+         if (opcode == VIF_NOP)
+         {
+@@ -572,7 +688,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ 
+             const bool zeroExtend = (imm & 0x4000u) != 0u;
+ 
+-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
++            const uint32_t addMode = vif1_regs.mode & 3u;
++            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && vl < 3u && !maskEnable && cl >= wl &&
++                (addMode == 0u || addMode == 3u))
++            {
++                kUnpackPlain[vl][vn](m_vu1Data, vuAddr, wl, cl - wl, data + pos, writeVectorCount, zeroExtend);
++            }
++            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+             {
+                 const uint8_t *srcBase = data + pos;
+                 uint32_t srcIndex = 0u;
+@@ -780,4 +902,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             continue;
+         }
+     }
++    if (interruptRaised)
++        stallForInterrupt();
++    return sizeBytes;
+ }
+diff --git a/ps2xRuntime/src/main.cpp b/ps2xRuntime/src/main.cpp
+index 563bcbd..9dba358 100644
+--- a/ps2xRuntime/src/main.cpp
++++ b/ps2xRuntime/src/main.cpp
+@@ -1,7 +1,9 @@
+ #include "ps2_runtime.h"
+ #include "games_database.h"
++#include "runtime/ps2_host_settings.h"
+ #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+ #include "ps2_debug_panel.h"
++#include "ps2_settings_menu.h"
+ #endif
+ 
+ #ifdef _DEBUG
+@@ -179,7 +181,8 @@ int main(int argc, char *argv[])
+         std::string elfName = pathObj.filename().string();
+         std::string normalizedId = normalizeGameId(elfName);
+ 
+-        std::string windowTitle = "PS2-Recomp | ";
++        // Automated runs ignore the controllers, and somebody at the PC should be able to tell.
++        std::string windowTitle = std::getenv("PS2X_NO_GAMEPAD") ? "PRUEBA AUTOMATICA, sin mando | " : "PS2-Recomp | ";
+         const char *gameName = getGameName(normalizedId);
+ 
+ #if !defined(PLATFORM_VITA)
+@@ -196,24 +199,34 @@ int main(int argc, char *argv[])
+         PS2Runtime runtime;
+ #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
+         // This hook is to prevent leak rlimgui deps to recompiler etc
+-        PS2DebugPanel debugPanel;
++        struct Ui
++        {
++            PS2DebugPanel debugPanel;
++            PS2SettingsMenu menu;
++        } ui;
+         runtime.setDebugUiCallbacks(
+             [](PS2Runtime &rt, void *userData)
+             {
+                 (void)rt;
+-                static_cast<PS2DebugPanel *>(userData)->initialize();
++                static_cast<Ui *>(userData)->debugPanel.initialize();
++                static_cast<Ui *>(userData)->menu.initialize();
+             },
+             [](PS2Runtime &rt, void *userData)
+             {
+-                static_cast<PS2DebugPanel *>(userData)->draw(rt);
++                Ui *ui = static_cast<Ui *>(userData);
++                ui->menu.draw(rt);
++                if (!ui->menu.visible())
++                    ui->debugPanel.draw(rt);
+             },
+             [](PS2Runtime &rt, void *userData)
+             {
+                 (void)rt;
+-                static_cast<PS2DebugPanel *>(userData)->shutdown();
++                static_cast<Ui *>(userData)->debugPanel.shutdown();
+             },
+-            &debugPanel);
++            &ui);
+ #endif
++        const char *otherSettings = std::getenv("PS2X_SETTINGS"); // automated runs keep their own
++    ps2x::loadHostSettings(otherSettings && *otherSettings ? std::filesystem::path(otherSettings) : pathObj.parent_path() / "ajustes.ini");
+         if (!runtime.initialize(windowTitle.c_str()))
+         {
+             std::cerr << "Failed to initialize PS2 runtime" << std::endl;
+diff --git a/ps2xTest/src/main.cpp b/ps2xTest/src/main.cpp
+index 5274e0c..7b391ee 100644
+--- a/ps2xTest/src/main.cpp
++++ b/ps2xTest/src/main.cpp
+@@ -20,6 +20,7 @@ void register_ps2_recompiler_tests();
+ void register_ps2_runtime_expansion_tests();
+ void register_ps2_float_semantics_tests();
+ void register_ps2_audio_stream_tests();
++void register_ps2_host_features_tests();
+ void reset_ps2_test_function_table();
+ 
+ int main()
+@@ -44,6 +45,7 @@ int main()
+     register_ps2_runtime_expansion_tests();
+     register_ps2_float_semantics_tests();
+     register_ps2_audio_stream_tests();
++    register_ps2_host_features_tests();
+     int res = MiniTest::Run();
+     std::cout.flush();
+     std::cerr.flush();
+diff --git a/ps2xTest/src/pad_input_tests.cpp b/ps2xTest/src/pad_input_tests.cpp
+index f5fbe70..6753841 100644
+--- a/ps2xTest/src/pad_input_tests.cpp
++++ b/ps2xTest/src/pad_input_tests.cpp
+@@ -2,6 +2,7 @@
+ #include "ps2_stubs.h"
+ #include "ps2_syscalls.h"
+ #include "Stubs/Pad.h"
++#include "runtime/ps2_host_settings.h"
+ 
+ #include <cstring>
+ #include <vector>
+@@ -325,7 +326,7 @@ void register_pad_input_tests()
+             setRegU32(ctx, 6, 4);
+             setRegU32(ctx, 7, static_cast<uint32_t>(-1));
+             ps2_stubs::scePadInfoMode(rdram.data(), &ctx, nullptr);
+-            t.IsTrue(static_cast<uint32_t>(getRegU32(&ctx, 2)) >= 1u, "scePadInfoMode table count should be non-zero");
++            t.Equals(static_cast<uint32_t>(getRegU32(&ctx, 2)), static_cast<uint32_t>(2), "a DualShock 2 offers two modes, also while digital");
+ 
+             setRegU32(ctx, 4, 0u);
+             setRegU32(ctx, 5, 0u);
+@@ -356,9 +357,9 @@ void register_pad_input_tests()
+             setRegU32(ctx, 4, 0u);
+             setRegU32(ctx, 5, 0u);
+             setRegU32(ctx, 6, 4);
+-            setRegU32(ctx, 7, 0u);
++            setRegU32(ctx, 7, 1u);
+             ps2_stubs::scePadInfoMode(rdram.data(), &ctx, nullptr);
+-            t.Equals(static_cast<uint32_t>(getRegU32(&ctx, 2)), static_cast<uint32_t>(7), "mode table entry should return DualShock in analog mode");
++            t.Equals(static_cast<uint32_t>(getRegU32(&ctx, 2)), static_cast<uint32_t>(7), "the second mode is the analog one");
+ 
+             closePadPort(ctx, rdram);
+         });
+@@ -414,6 +415,37 @@ void register_pad_input_tests()
+             closePadPort(ctx, rdram);
+         });
+ 
++        tc.Run("the multitap slots answer only for players with something in their hands", [](TestCase &t)
++               {
++            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
++            R5900Context ctx;
++            const auto state = [&](uint32_t port, uint32_t slot)
++            {
++                setRegU32(ctx, 4, port);
++                setRegU32(ctx, 5, slot);
++                ps2_stubs::scePadGetState(rdram.data(), &ctx, nullptr);
++                return static_cast<uint32_t>(getRegU32(&ctx, 2));
++            };
++            const ps2x::HostSettings before = ps2x::hostSettings();
++            ps2x::hostSettings().otherPlayers = {ps2x::PadDevice::KeysIJKL, ps2x::PadDevice::Controller, ps2x::PadDevice::KeysNumpad};
++            ps2_stubs::scePadInit(rdram.data(), &ctx, nullptr);
++            for (uint32_t slot = 0; slot < 3u; ++slot)
++            {
++                openPadPort(ctx, rdram, 1u, slot);
++                t.Equals(static_cast<uint32_t>(getRegU32(&ctx, 2)), 1u, "every slot opens");
++            }
++            openPadPort(ctx, rdram, 1u, 3u);
++            t.Equals(static_cast<uint32_t>(getRegU32(&ctx, 2)), 0u, "there is no fifth player");
++            t.Equals(state(1u, 0u), 6u, "player 2 is on the keyboard");
++            t.Equals(state(1u, 1u), 0u, "player 3 has no controller");
++            t.Equals(state(1u, 2u), 6u, "player 4 is on the numeric keypad");
++            closePadPort(ctx, rdram, 1u, 0u);
++            t.Equals(state(1u, 0u), 0u, "slots close one by one");
++            t.Equals(state(1u, 2u), 6u, "and the others stay open");
++            ps2x::hostSettings() = before;
++            ps2_stubs::scePadInit(rdram.data(), &ctx, nullptr);
++        });
++
+         tc.Run("pad setters return success", [](TestCase &t)
+                {
+             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+@@ -516,8 +548,8 @@ void register_pad_input_tests()
+             t.Equals(data[14], static_cast<uint8_t>(0xFF), "cross pressure should be populated when pressed");
+             t.Equals(data[15], static_cast<uint8_t>(0x00), "square pressure should be clear when not pressed");
+             t.Equals(data[16], static_cast<uint8_t>(0xFF), "L1 pressure should be populated when pressed");
+-            t.Equals(data[17], static_cast<uint8_t>(0x00), "L2 pressure should be clear when not pressed");
+-            t.Equals(data[18], static_cast<uint8_t>(0x00), "R1 pressure should be clear when not pressed");
++            t.Equals(data[17], static_cast<uint8_t>(0x00), "R1 pressure should be clear when not pressed");
++            t.Equals(data[18], static_cast<uint8_t>(0x00), "L2 pressure should be clear when not pressed");
+             t.Equals(data[19], static_cast<uint8_t>(0xFF), "R2 pressure should be populated when pressed");
+ 
+             setRegU32(ctx, 4, 0u);
+diff --git a/ps2xTest/src/ps2_host_features_tests.cpp b/ps2xTest/src/ps2_host_features_tests.cpp
+new file mode 100644
+index 0000000..8423dc5
+--- /dev/null
++++ b/ps2xTest/src/ps2_host_features_tests.cpp
+@@ -0,0 +1,409 @@
++#include "MiniTest.h"
++#include "runtime/gs/gs_hd_renderer.h"
++#include "runtime/gs/gs_hd_textures.h"
++#include "runtime/ps2_host_settings.h"
++#include "runtime/ps2_overlays.h"
++
++#if defined(PS2X_SDL_GAMEPADS)
++#define SDL_MAIN_HANDLED
++#include <SDL3/SDL.h>
++#endif
++#include <chrono>
++#include <cstring>
++#include <filesystem>
++#include <set>
++#include <thread>
++#include <vector>
++
++using namespace ps2x;
++
++namespace
++{
++    constexpr int kKeyX = 88, kPadA = 7, kRightTrigger = 12; // raylib: KEY_X, RIGHT_FACE_DOWN, RIGHT_TRIGGER_2
++
++    uint16_t held(const uint8_t *data) { return static_cast<uint16_t>(~(data[2] | data[3] << 8)); }
++
++    void firstRace(uint8_t *, R5900Context *, PS2Runtime *) {}
++    void secondRace(uint8_t *, R5900Context *, PS2Runtime *) {}
++
++    uint64_t hashOf(const std::vector<uint32_t> &words)
++    {
++        uint64_t hash = 0xCBF29CE484222325ull;
++        for (const uint32_t word : words)
++            hash = (hash ^ word) * 0x100000001B3ull;
++        return hash;
++    }
++}
++
++void register_ps2_host_features_tests()
++{
++    MiniTest::Case("HostFeatures", [](TestCase &tc)
++                   {
++        tc.Run("keyboard and controller reach the same pad report", [](TestCase &t)
++        {
++            HostSettings settings;
++            std::set<int> keys{kKeyX}, buttons;
++            PadSource source;
++            source.keyDown = [&](int key) { return keys.count(key) != 0; };
++            uint8_t data[32];
++            buildPadReport(settings, source, data);
++            t.Equals(held(data), static_cast<uint16_t>(1u << PadCross), "X on the keyboard is cross");
++            t.Equals(static_cast<int>(data[14]), 255, "a key presses cross all the way");
++            t.Equals(static_cast<int>(data[6]), 128, "the stick rests in the middle");
++
++            source.buttonDown = [&](int button) { return buttons.count(button) != 0; };
++            keys.clear();
++            buttons = {kPadA};
++            source.axes[0] = 1.0f;
++            source.axes[1] = 0.1f; // inside the dead zone
++            buildPadReport(settings, source, data);
++            t.Equals(held(data), static_cast<uint16_t>(1u << PadCross), "the lower face button is cross");
++            t.Equals(static_cast<int>(data[6]), 255, "full right");
++            t.Equals(static_cast<int>(data[7]), 128, "small movements are ignored");
++            source.axes[0] = -1.0f;
++            buildPadReport(settings, source, data);
++            t.Equals(static_cast<int>(data[6]), 0, "full left");
++        });
++
++        tc.Run("triggers work as pedals only when asked to", [](TestCase &t)
++        {
++            HostSettings settings;
++            PadSource source;
++            source.buttonDown = [](int button) { return button == kRightTrigger; };
++            source.axes[5] = 0.0f; // half way
++            uint8_t data[32];
++            buildPadReport(settings, source, data);
++            t.Equals(held(data), static_cast<uint16_t>(1u << PadR2), "normally it is R2");
++            settings.triggersAsPedals = true;
++            buildPadReport(settings, source, data);
++            t.Equals(held(data), static_cast<uint16_t>(1u << PadCross), "as a pedal it is cross");
++            t.Equals(static_cast<int>(data[14]), 128, "with the pressure of the trigger");
++        });
++
++        tc.Run("four players share the keyboard and the controllers", [](TestCase &t)
++        {
++            HostSettings settings;
++            for (int player = 0; player < kPadPlayers; ++player)
++                t.IsTrue(padRoute(settings, player).controller == player && padRoute(settings, player).keyboard == (player == 0), "one controller each");
++            settings.firstPlayerController = false;
++            settings.otherPlayers = {PadDevice::Controller, PadDevice::KeysIJKL, PadDevice::Controller};
++            t.Equals(padRoute(settings, 0).controller, -1, "player 1 keeps the keyboard");
++            t.Equals(padRoute(settings, 1).controller, 0, "player 2 takes the first controller");
++            t.IsTrue(padRoute(settings, 2).keyboard && padRoute(settings, 2).controller == -1, "player 3 plays on the keyboard");
++            t.Equals(padRoute(settings, 3).controller, 1, "player 4 takes the next one");
++
++            settings.otherPlayers = {PadDevice::KeysIJKL, PadDevice::KeysNumpad, PadDevice::Controller};
++            std::set<int> used;
++            for (int player = 0; player < 3; ++player)
++                for (const auto &keys : padRoute(settings, player).keys)
++                    for (const int key : keys)
++                        t.IsTrue(key == 0 || used.insert(key).second, "no key belongs to two players");
++            t.Equals(padRoute(settings, 0).keys[PadCross][0], kKeyX, "player 1 still accelerates");
++
++            t.IsTrue(padPlayer(0, 0) == 0 && padPlayer(1, 0) == 1 && padPlayer(1, 2) == 3, "multitap on the second port");
++            t.IsTrue(padPlayer(0, 1) == -1 && padPlayer(1, 3) == -1 && padPlayer(2, 0) == -1, "nobody elsewhere");
++        });
++
++        tc.Run("a phone controller gets the usual layout and a wheel none", [](TestCase &t)
++        {
++            // GameSir Nova Lite over Bluetooth, as Windows shows it.
++            const std::string guid = "03000000373500004110000000000000";
++            const std::string mapping = guessPadMapping(guid, 6, 19, 1);
++            t.IsTrue(mapping.rfind(guid + ",", 0) == 0, "for this controller");
++            for (const char *part : {",a:b0,", ",x:b3,", ",righttrigger:b9,", ",rightx:a3,", ",righty:a4,", ",dpup:h0.1,", ",platform:Windows,"})
++                t.IsTrue(mapping.find(part) != std::string::npos, part);
++            t.IsTrue(guessPadMapping(guid, 4, 16, 1).find(",rightx:a2,righty:a3,") != std::string::npos, "without trigger axes");
++            t.IsTrue(guessPadMapping(guid, 3, 19, 1).empty() && guessPadMapping(guid, 6, 10, 1).empty() && guessPadMapping(guid, 6, 19, 0).empty(), "anything else is left alone");
++        });
++
++#if defined(PS2X_SDL_GAMEPADS)
++        tc.Run("a controller plugged in while playing is read, shaken and let go", [](TestCase &t)
++        {
++            struct Motors
++            {
++                int large = -1, small = -1;
++            } motors;
++            updatePads(); // starts SDL and takes whatever is really connected
++            SDL_VirtualJoystickDesc desc;
++            SDL_INIT_INTERFACE(&desc);
++            desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
++            desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
++            desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
++            desc.name = "Mando de prueba";
++            desc.userdata = &motors;
++            desc.Rumble = [](void *user, Uint16 large, Uint16 small)
++            {
++                *static_cast<Motors *>(user) = {large, small};
++                return true;
++            };
++            const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
++            t.IsTrue(id != 0, "SDL should offer virtual controllers");
++            updatePads();
++            int pad = -1, order = -1;
++            for (int i = 0, seen = 0; i < kPadPlayers; ++i)
++                if (padReady(i))
++                {
++                    if (padName(i) == "Mando de prueba")
++                        pad = i, order = seen;
++                    ++seen;
++                }
++            t.IsTrue(pad >= 0, "it should be ready without restarting anything");
++
++            SDL_Joystick *joystick = SDL_OpenJoystick(id);
++            SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX, -32768);
++            SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0); // half way of -32768..32767
++            SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, true);
++            SDL_UpdateJoysticks();
++            updatePads();
++            t.IsTrue(padButtonDown(pad, 7) && padButtonPressed(pad, 7), "the lower button is cross");
++            t.IsTrue(padAxis(pad, 0) == -1.0f, "the stick reaches the end");
++            PadSource source;
++            source.buttonDown = [pad](int button) { return padButtonDown(pad, button); };
++            for (int axis = 0; axis < 6; ++axis)
++                source.axes[axis] = padAxis(pad, axis);
++            uint8_t data[32];
++            buildPadReport(HostSettings{}, source, data);
++            t.Equals(held(data), static_cast<uint16_t>(1u << PadCross | 1u << PadR2), "both reach the DualShock 2 report");
++            t.IsTrue(data[19] >= 126 && data[19] <= 129, "R2 keeps how far the trigger is squeezed");
++            updatePads();
++            t.IsTrue(padButtonDown(pad, 7) && !padButtonPressed(pad, 7), "held is not pressed again");
++
++            setRumble(order, 1.0f, 128.0f / 255.0f);
++            updatePads();
++            t.Equals(motors.large, 128 * 257, "the large motor goes from 0..255 to 0..65535");
++            t.Equals(motors.small, 65535, "the small one is on or off");
++            setGuestPaused(true);
++            updatePads();
++            t.IsTrue(motors.large == 0 && motors.small == 0, "a paused game does not shake");
++            setGuestPaused(false);
++
++            SDL_CloseJoystick(joystick);
++            SDL_DetachVirtualJoystick(id);
++            updatePads();
++            t.IsTrue(!padReady(pad) && !padButtonDown(pad, 7), "unplugged, it lets everything go");
++        });
++#endif
++
++        tc.Run("resolutions go round, fit the monitor and end in full screen", [](TestCase &t)
++        {
++            HostSettings settings;
++            t.IsTrue(resolutionName(settings) == "Normal", "the default window");
++            stepResolution(settings, 1, 1080);
++            t.IsTrue(resolutionName(settings) == "640 x 480", "the first size");
++            stepResolution(settings, -2, 1080);
++            t.IsTrue(settings.fullscreen, "backwards from the first one");
++            t.Equals(settings.windowHeight, 480, "leaving the full screen finds the last window");
++            stepResolution(settings, -1, 1080);
++            t.IsTrue(!settings.fullscreen && settings.windowHeight == 1080, "nothing taller than the monitor");
++        });
++
++        tc.Run("settings survive a restart and bad values are ignored", [](TestCase &t)
++        {
++            const std::filesystem::path file = std::filesystem::temp_directory_path() / "ps2x_settings_test.ini";
++            const HostSettings before = hostSettings();
++            loadHostSettings(file);
++            hostSettings().volume = 35;
++            hostSettings().aspect = Aspect::Stretch;
++            hostSettings().keys[PadCross] = {65, 0};
++            saveHostSettings();
++            hostSettings() = HostSettings{};
++            loadHostSettings(file);
++            t.Equals(hostSettings().volume, 35, "volume");
++            t.IsTrue(hostSettings().aspect == Aspect::Stretch, "aspect");
++            t.Equals(hostSettings().keys[PadCross][0], 65, "key");
++            hostSettings().volume = 9000;
++            hostSettings().filter = static_cast<Filter>(77);
++            saveHostSettings();
++            loadHostSettings(file);
++            t.Equals(hostSettings().volume, 100, "volume is limited");
++            t.IsTrue(hostSettings().filter == Filter::Smooth, "an unknown filter falls back");
++            std::filesystem::remove(file);
++            loadHostSettings({});
++            hostSettings() = before;
++        });
++
++        tc.Run("a saved texture comes back as it was, under the name of its contents", [](TestCase &t)
++        {
++            const std::filesystem::path folder = std::filesystem::temp_directory_path() / "ps2x_textures_test";
++            std::filesystem::remove_all(folder);
++            HdTextureFolder::Picture picture{0x0123456789ABCDEFull, 4u, 2u, {}};
++            for (uint32_t i = 0; i < 8u; ++i)
++                picture.pixels.push_back((i * 18u) << 24u | 0x00102030u * i); // alpha 0 to 126, of 128
++            const std::vector<uint32_t> pixels = picture.pixels;
++            const std::filesystem::path saved = folder / "volcado" / "0123456789abcdef-4x2.png";
++            const auto until = [](auto done)
++            {
++                for (int i = 0; i < 500 && !done(); ++i)
++                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++            };
++            std::error_code error;
++            {
++                HdTextureFolder files;
++                files.open(folder);
++                files.save(std::move(picture));
++                until([&] { return std::filesystem::exists(saved, error) && std::filesystem::file_size(saved, error) > 60u; });
++            }
++            t.IsTrue(std::filesystem::exists(saved), "saved");
++            HdTextureFolder files;
++            files.open(folder);
++            t.IsTrue(!files.ask(0x0123456789ABCDEFull), "what was saved is not a replacement");
++            std::filesystem::copy_file(saved, folder / "0123456789ABCDEF mine.png", error);
++            files.open(folder);
++            t.IsTrue(files.ask(0x0123456789ABCDEFull), "the folder has it");
++            t.IsTrue(!files.ask(1u), "and no other");
++            HdTextureFolder::Picture back;
++            until([&] { return files.take(back); });
++            t.IsTrue(back.width == 4u && back.height == 2u && back.pixels == pixels, "same pixels");
++            std::filesystem::remove_all(folder, error);
++        });
++
++        tc.Run("the CPU stops drawing what the card draws until its memory is needed", [](TestCase &t)
++        {
++            std::vector<uint8_t> vram(4u << 20u, 0u);
++            HdRecorder recorder([] {}, [](const GSDrawState &, uint32_t *) {});
++            recorder.configure({1u, 0u, false, false});
++            GSPrimitiveBatch box{};
++            box.vertexCount = 2u;
++            box.state.prim.type = GS_PRIM_SPRITE;
++            box.state.context.frame = {0u, 8u, GS_PSM_CT32, 0u};
++            box.state.context.scissor = {0u, 511u, 0u, 447u};
++            box.state.context.zbuf.zmask = true;
++            box.state.context.test = 1ull << 16u | 1ull << 17u; // depth always passes
++            box.vertices[1].x = 512.0f;
++            box.vertices[1].y = 448.0f;
++            const GSFrameReg source{0u, 8u, GS_PSM_CT32, 0u};
++            const auto picture = [&]
++            {
++                recorder.fullPicture(source, 128u, 512u, 448u, {128u, 128u, 128u}, vram.data());
++                const bool skipped = recorder.draw(box, vram.data(), 1u);
++                recorder.endPicture(true, 128u, 8u);
++                while (auto packet = hdQueue().pop())
++                    hdQueue().recycle(std::move(packet));
++                return skipped;
++            };
++            t.IsTrue(!picture(), "at first both draw");
++            for (int i = 0; i < 60; ++i)
++                (void)picture();
++            t.IsTrue(recorder.alone() && picture(), "then only the card");
++            recorder.reads(200u * 32u, 8u, GS_PSM_CT32, 0u, 0u, 64u, 32u);
++            t.IsTrue(recorder.alone(), "other memory can be read");
++            recorder.wrote(0u, 8u, GS_PSM_CT32, 0u, 0u, 64u, 32u);
++            recorder.reads(0u, 8u, GS_PSM_CT32, 0u, 0u, 64u, 32u);
++            t.IsTrue(recorder.alone(), "and what was written after drawing");
++            recorder.reads(0u, 8u, GS_PSM_CT32, 64u, 0u, 64u, 32u);
++            t.IsTrue(!recorder.alone() && !picture(), "reading the picture brings the CPU back");
++            recorder.configure({});
++            while (auto packet = hdQueue().pop())
++                hdQueue().recycle(std::move(packet));
++        });
++
++        tc.Run("a page painted again in strips does not need what was there", [](TestCase &t)
++        {
++            std::vector<uint8_t> vram(4u << 20u, 0u);
++            uint32_t paper = 0x80FFFFFFu;
++            HdRecorder recorder([] {}, [&](const GSDrawState &, uint32_t *colors) { std::fill(colors, colors + 256, paper); });
++            recorder.configure({1u, 0u, false, false});
++            GSPrimitiveBatch box{};
++            box.vertexCount = 2u;
++            box.state.prim.type = GS_PRIM_SPRITE;
++            box.state.context.frame = {0u, 8u, GS_PSM_CT32, 0u};
++            box.state.context.scissor = {0u, 511u, 0u, 447u};
++            box.state.context.zbuf.zmask = true;
++            box.state.context.test = 1ull << 16u | 1ull << 17u; // depth always passes
++            box.vertices[1].x = 512.0f;
++            box.vertices[1].y = 448.0f;
++            GSPrimitiveBatch other = box; // the same memory in another shape, so the page is never what the card has
++            other.state.context.frame = {300u, 8u, GS_PSM_CT32, 0u};
++            other.state.context.scissor = {0u, 511u, 0u, 63u};
++            other.vertices[1].y = 64.0f;
++            GSPrimitiveBatch strip = box;
++            strip.state.prim.tme = strip.state.prim.abe = strip.state.prim.fst = true;
++            strip.state.context.frame = {300u, 4u, GS_PSM_CT32, 0u};
++            strip.state.context.scissor = {0u, 255u, 0u, 255u};
++            strip.state.context.alpha = 0x44u;
++            strip.state.context.tex0.tbp0 = 480u * 32u;
++            strip.state.context.tex0.tbw = 4u;
++            strip.state.context.tex0.psm = GS_PSM_T8;
++            strip.state.context.tex0.tcc = 1u;
++            strip.state.textureWidth = strip.state.textureHeight = 256u;
++            strip.vertices[1].a = 128u;
++            strip.vertices[1].y = 256.0f;
++            uint64_t palette = 1u;
++            const GSFrameReg source{0u, 8u, GS_PSM_CT32, 0u};
++            const auto picture = [&]
++            {
++                recorder.fullPicture(source, 128u, 512u, 448u, {128u, 128u, 128u}, vram.data());
++                (void)recorder.draw(box, vram.data(), palette);
++                (void)recorder.draw(other, vram.data(), palette);
++                for (uint32_t x = 0; x < 256u; x += 32u)
++                {
++                    strip.vertices[0].x = static_cast<float>(x);
++                    strip.vertices[1].x = static_cast<float>(x + 32u);
++                    (void)recorder.draw(strip, vram.data(), palette);
++                }
++                recorder.endPicture(true, 128u, 8u);
++                while (auto packet = hdQueue().pop())
++                    hdQueue().recycle(std::move(packet));
++            };
++            for (int i = 0; i < 60; ++i)
++                picture();
++            t.IsTrue(recorder.alone(), "solid paper covers what was there");
++            GSPrimitiveBatch photo = strip; // a texture that arrives where the page is still being drawn, for another page
++            photo.state.context.frame.fbp = 340u;
++            photo.state.context.tex0.tbp0 = 300u * 32u;
++            const uint32_t before = strip.state.context.frame.fbp;
++            recorder.fullPicture(source, 128u, 512u, 448u, {128u, 128u, 128u}, vram.data());
++            (void)recorder.draw(box, vram.data(), palette);
++            const auto paint = [&](GSPrimitiveBatch &page)
++            {
++                for (uint32_t x = 0; x < 256u; x += 32u)
++                {
++                    page.vertices[0].x = static_cast<float>(x);
++                    page.vertices[1].x = static_cast<float>(x + 32u);
++                    (void)recorder.draw(page, vram.data(), palette);
++                }
++            };
++            paint(strip);
++            recorder.wrote(before * 32u, 4u, GS_PSM_T8, 0u, 0u, 192u, 192u);
++            GSPrimitiveBatch text = strip;
++            text.vertices[0].x = 40.0f;
++            text.vertices[0].y = 40.0f;
++            text.vertices[1].x = 60.0f;
++            text.vertices[1].y = 60.0f;
++            (void)recorder.draw(text, vram.data(), palette);
++            paint(photo);
++            t.IsTrue(recorder.alone(), "a page and a texture share memory while the page is drawn");
++            recorder.endPicture(true, 128u, 8u);
++            while (auto packet = hdQueue().pop())
++                hdQueue().recycle(std::move(packet));
++            paper = 0x40FFFFFFu;
++            ++palette;
++            picture();
++            t.IsTrue(!recorder.alone(), "thin paper does not");
++            recorder.configure({});
++            while (auto packet = hdQueue().pop())
++                hdQueue().recycle(std::move(packet));
++        });
++
++        tc.Run("a call goes to the overlay that is in memory", [](TestCase &t)
++        {
++            constexpr uint32_t base = 0x01F00000u;
++            const std::vector<uint32_t> first{0x11111111u, 0x22222222u, 0x33333333u}, second{0x11111111u, 0x99999999u, 0x44444444u};
++            static const PS2OverlayProbe firstProbe[] = {{base + 4u, 0x22222222u}}, secondProbe[] = {{base + 4u, 0x99999999u}};
++            static const PS2OverlayEntry firstEntry[] = {{base, firstRace}}, secondEntry[] = {{base, secondRace}};
++            registerPs2Overlay({"first", base, 12u, hashOf(first), firstProbe, firstEntry});
++            registerPs2Overlay({"second", base, 12u, hashOf(second), secondProbe, secondEntry});
++
++            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
++            t.IsTrue(findPs2OverlayFunction(rdram.data(), base) == nullptr, "nothing loaded");
++            std::memcpy(rdram.data() + base, first.data(), 12);
++            t.IsTrue(findPs2OverlayFunction(rdram.data(), base) == firstRace, "first");
++            t.IsTrue(findPs2OverlayFunction(rdram.data(), base + 4u) == nullptr, "not an entry point");
++            std::memcpy(rdram.data() + base, second.data(), 12);
++            t.IsTrue(findPs2OverlayFunction(rdram.data(), base) == secondRace, "second replaces it");
++            rdram[base + 8] ^= 1;
++            std::memcpy(rdram.data() + base, first.data(), 8);
++            t.IsTrue(findPs2OverlayFunction(rdram.data(), base) == nullptr, "half loaded code is not used");
++        });
++    });
++}
+\ No newline at end of file

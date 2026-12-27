@@ -1,0 +1,928 @@
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+index f6f3e41..d5c59ec 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
+@@ -10,8 +10,12 @@ namespace ps2_stubs
+         constexpr uint32_t kCdStreamBlocking = 1u;
+         constexpr uint32_t kDvdSectorsPerSecondX1 = 675u;
+         constexpr uint32_t kDvdSectorsPerSecondX4 = kDvdSectorsPerSecondX1 * 4u;
+-        constexpr uint64_t kNtScFieldsPerSecondNumerator = 60000u;
+-        constexpr uint64_t kNtScFieldsPerSecondDenominator = 1001u;
++        // Sectors are produced per display field: 60000/1001 Hz, or 50 Hz on a PAL display.
++        uint64_t fieldsPerSecondNumerator(PS2Runtime *runtime)
++        {
++            return runtime && runtime->eeScheduler().palFieldRate() ? 50050u : 60000u;
++        }
++        constexpr uint64_t kFieldsPerSecondDenominator = 1001u;
+ 
+         struct CdStreamTimingState
+         {
+@@ -88,11 +92,11 @@ namespace ps2_stubs
+             const uint64_t elapsedTicks = tick - g_cdStreamTiming.lastVSyncTick;
+             g_cdStreamTiming.lastVSyncTick = tick;
+ 
+-            // 59.94 Hz field clock: sectors = fields * sectors/s * 1001 / 60000.
+-            const uint64_t unitsPerTick = static_cast<uint64_t>(g_cdStreamTiming.sectorsPerSecond) * kNtScFieldsPerSecondDenominator;
++            // sectors = fields * sectors/s / fields per second.
++            const uint64_t unitsPerTick = static_cast<uint64_t>(g_cdStreamTiming.sectorsPerSecond) * kFieldsPerSecondDenominator;
+             const uint64_t accumulated = g_cdStreamTiming.productionRemainder + elapsedTicks * unitsPerTick;
+-            const uint64_t elapsedProduction = accumulated / kNtScFieldsPerSecondNumerator;
+-            g_cdStreamTiming.productionRemainder = accumulated % kNtScFieldsPerSecondNumerator;
++            const uint64_t elapsedProduction = accumulated / fieldsPerSecondNumerator(runtime);
++            g_cdStreamTiming.productionRemainder = accumulated % fieldsPerSecondNumerator(runtime);
+             if (elapsedProduction == 0u)
+             {
+                 return;
+@@ -152,11 +156,11 @@ namespace ps2_stubs
+                 return now;
+             }
+ 
+-            const uint64_t requiredUnits = static_cast<uint64_t>(sectorsNeeded) * kNtScFieldsPerSecondNumerator;
++            const uint64_t requiredUnits = static_cast<uint64_t>(sectorsNeeded) * fieldsPerSecondNumerator(runtime);
+             const uint64_t remainingUnits = requiredUnits > g_cdStreamTiming.productionRemainder
+                                                 ? requiredUnits - g_cdStreamTiming.productionRemainder
+                                                 : 0u;
+-            const uint64_t unitsPerTick = static_cast<uint64_t>(g_cdStreamTiming.sectorsPerSecond) * kNtScFieldsPerSecondDenominator;
++            const uint64_t unitsPerTick = static_cast<uint64_t>(g_cdStreamTiming.sectorsPerSecond) * kFieldsPerSecondDenominator;
+             const uint64_t ticks = std::max<uint64_t>(1u, (remainingUnits + unitsPerTick - 1u) / unitsPerTick);
+             return now + ticks;
+         }
+@@ -169,6 +173,18 @@ namespace ps2_stubs
+         }
+     }
+ 
++    bool readFoundCdFile(uint32_t lsn, uint32_t sectors, void *destination)
++    {
++        CdFileEntry entry;
++        if (!destination || !findRegisteredCdFileForLbn(lsn, entry) || sectors > entry.baseLbn + entry.sectors - lsn)
++            return false;
++        const int32_t eeError = g_lastCdError; // the two processors keep their own
++        const bool read = readHostRange(entry.hostPath, static_cast<uint64_t>(lsn - entry.baseLbn) * kCdSectorSize,
++                                        static_cast<uint8_t *>(destination), static_cast<size_t>(sectors) * kCdSectorSize);
++        g_lastCdError = eeError;
++        return read;
++    }
++
+     CdDebugSnapshot getCdDebugSnapshot()
+     {
+         CdDebugSnapshot snapshot{};
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index 44eaef4..3781c8a 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -484,6 +484,19 @@ namespace ps2_stubs
+         constexpr size_t kMpegTimingScanLimit = 4096u;
+         constexpr size_t kMaxDecodedPicturesAhead = 8u;
+ 
++        struct MpegStreamCallbackEvent
++        {
++            uint32_t mpegAddr = 0u;
++            uint32_t streamType = 0u;
++            uint32_t dataAddr = 0u;
++            uint32_t len = 0u;
++            uint64_t pts = 0xFFFFFFFFFFFFFFFFull;
++            uint64_t dts = 0xFFFFFFFFFFFFFFFFull;
++            // Input bytes of the demux call that precede this event's packet.
++            uint32_t packetStart = 0u;
++            std::vector<MpegRegisteredCallback> callbacks;
++        };
++
+         struct MpegPlaybackState
+         {
+             uint32_t picturesServed = 0u;
+@@ -500,6 +513,10 @@ namespace ps2_stubs
+             std::vector<uint8_t> videoSequenceSyncBuffer;
+             std::vector<uint8_t> pssBuffer;
+             std::vector<uint32_t> pssGuestAddrs;
++            size_t demuxCallBytes = 0u;
++            // Audio the game had no room for: already parsed, but still reported as unread to the game.
++            std::vector<MpegStreamCallbackEvent> heldEvents;
++            uint32_t heldBytes = 0u;
+             std::deque<MpegDecodedFrame> decodedFrames;
+             std::unique_ptr<MpegFfmpegDecoder> decoder;
+             uint8_t frameRateCode = 0u;
+@@ -514,17 +531,6 @@ namespace ps2_stubs
+             uint64_t ptsPresentationBaseTickQ32 = 0u;
+         };
+ 
+-        struct MpegStreamCallbackEvent
+-        {
+-            uint32_t mpegAddr = 0u;
+-            uint32_t streamType = 0u;
+-            uint32_t dataAddr = 0u;
+-            uint32_t len = 0u;
+-            uint64_t pts = 0xFFFFFFFFFFFFFFFFull;
+-            uint64_t dts = 0xFFFFFFFFFFFFFFFFull;
+-            std::vector<MpegRegisteredCallback> callbacks;
+-        };
+-
+         struct MpegStubState
+         {
+             bool initialized = false;
+@@ -700,14 +706,21 @@ namespace ps2_stubs
+             }
+         }
+ 
++        // Picture intervals are kept in NTSC fields (60000/1001 Hz); a PAL display ticks at 50 Hz.
++        uint64_t ntscFieldsToDisplayQ32(uint64_t fieldsQ32, bool pal)
++        {
++            return pal ? (fieldsQ32 * 1001u + 600u) / 1200u : fieldsQ32;
++        }
++
+         uint64_t decodedFrameIntervalQ32(const MpegPlaybackState &playback,
+-                                         const MpegDecodedFrame &frame)
++                                         const MpegDecodedFrame &frame,
++                                         bool pal)
+         {
+             const uint64_t base = playback.pictureIntervalQ32 != 0u
+                                       ? playback.pictureIntervalQ32
+                                       : kDefaultPictureIntervalQ32;
+             const uint64_t fields = static_cast<uint64_t>(2 + std::max(0, frame.repeatPict));
+-            return std::max(kPictureClockOne, (base * fields + 1u) / 2u);
++            return std::max(kPictureClockOne, ntscFieldsToDisplayQ32((base * fields + 1u) / 2u, pal));
+         }
+ 
+         constexpr uint64_t kMpegPtsWrap = 1ull << 33u;
+@@ -742,7 +755,7 @@ namespace ps2_stubs
+             return wholeQ32 + remainderQ32;
+         }
+ 
+-        uint64_t presentationTickForFrame(MpegPlaybackState &playback, const MpegDecodedFrame &frame, uint64_t currentTickQ32)
++        uint64_t presentationTickForFrame(MpegPlaybackState &playback, const MpegDecodedFrame &frame, uint64_t currentTickQ32, bool pal)
+         {
+             if (frame.pts90k < 0)
+             {
+@@ -763,10 +776,11 @@ namespace ps2_stubs
+             const int64_t delta = mpegPtsDelta90k(playback.firstPresentedPts90k, frame.pts90k);
+             if (delta >= 0)
+             {
+-                return playback.ptsPresentationBaseTickQ32 + mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(delta));
++                return playback.ptsPresentationBaseTickQ32 +
++                       ntscFieldsToDisplayQ32(mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(delta)), pal);
+             }
+ 
+-            const uint64_t backwards = mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(-delta));
++            const uint64_t backwards = ntscFieldsToDisplayQ32(mpegPtsDeltaToVSyncQ32(static_cast<uint64_t>(-delta)), pal);
+             return playback.ptsPresentationBaseTickQ32 > backwards
+                        ? playback.ptsPresentationBaseTickQ32 - backwards
+                        : 0u;
+@@ -1155,6 +1169,7 @@ namespace ps2_stubs
+                                       uint32_t dataAddr,
+                                       uint32_t len,
+                                       std::vector<MpegStreamCallbackEvent> &callbackEvents,
++                                      uint32_t packetStart,
+                                       int64_t pts90k = -1,
+                                       int64_t dts90k = -1)
+         {
+@@ -1165,6 +1180,7 @@ namespace ps2_stubs
+             event.len = len;
+             event.pts = pts90k >= 0 ? static_cast<uint64_t>(pts90k) : 0xFFFFFFFFFFFFFFFFull;
+             event.dts = dts90k >= 0 ? static_cast<uint64_t>(dts90k) : 0xFFFFFFFFFFFFFFFFull;
++            event.packetStart = packetStart;
+             event.callbacks = matchingStreamCallbacks(mpegAddr, streamType);
+             if (!event.callbacks.empty())
+             {
+@@ -1314,6 +1330,8 @@ namespace ps2_stubs
+                     }
+                 }
+ 
++                const uint32_t packetStart = static_cast<uint32_t>(
++                    playback.demuxCallBytes - std::min(playback.demuxCallBytes, buffer.size()));
+                 if (isVideoStreamId(streamId))
+                 {
+                     const MpegPesHeader pes = parsePesHeader(buffer.data(), packetEnd);
+@@ -1328,6 +1346,7 @@ namespace ps2_stubs
+                                 playback.pssGuestAddrs[payloadStart],
+                                 static_cast<uint32_t>(packetEnd - payloadStart),
+                                 callbackEvents,
++                                packetStart,
+                                 pes.pts90k,
+                                 pes.dts90k);
+                         }
+@@ -1351,6 +1370,7 @@ namespace ps2_stubs
+                             playback.pssGuestAddrs[payloadStart],
+                             static_cast<uint32_t>(packetEnd - payloadStart),
+                             callbackEvents,
++                            packetStart,
+                             pes.pts90k,
+                             pes.dts90k);
+                         queueStreamCallbackEvent(
+@@ -1359,6 +1379,7 @@ namespace ps2_stubs
+                             playback.pssGuestAddrs[payloadStart],
+                             static_cast<uint32_t>(packetEnd - payloadStart),
+                             callbackEvents,
++                            packetStart,
+                             pes.pts90k,
+                             pes.dts90k);
+                     }
+@@ -1460,6 +1481,7 @@ namespace ps2_stubs
+             }
+             playback.sawInput = true;
+ 
++            playback.demuxCallBytes += size;
+             playback.pssBuffer.insert(playback.pssBuffer.end(), data, data + size);
+             playback.pssGuestAddrs.reserve(playback.pssGuestAddrs.size() + size);
+             for (size_t i = 0; i < size; ++i)
+@@ -1583,7 +1605,8 @@ namespace ps2_stubs
+                                          R5900Context *callerCtx,
+                                          PS2Runtime *runtime,
+                                          const MpegStreamCallbackEvent &event,
+-                                         const MpegRegisteredCallback &callback)
++                                         const MpegRegisteredCallback &callback,
++                                         std::function<void(bool, R5900Context &)> onResult = {})
+         {
+             if (!rdram || !callerCtx || !runtime || callback.func == 0u || !runtime->hasFunction(callback.func))
+             {
+@@ -1613,13 +1636,86 @@ namespace ps2_stubs
+             GuestInvocation invocation{};
+             invocation.kind = GuestInvocationKind::RpcCallback;
+             invocation.context = callbackCtx;
+-            invocation.onComplete = [runtime, cbDataAddr](const R5900Context &, R5900Context &)
++            const bool synchronous = static_cast<bool>(onResult);
++            invocation.onComplete = [runtime, cbDataAddr, onResult = std::move(onResult)](
++                                        const R5900Context &completed, R5900Context &parent)
+             {
+                 runtime->guestFree(cbDataAddr);
++                if (onResult)
++                {
++                    onResult(getRegU32(&completed, 2) != 0u, parent);
++                }
+             };
++            if (synchronous)
++            {
++                runtime->eeScheduler().invokeCurrent(std::move(invocation));
++            }
+             runtime->eeScheduler().queueInvocation(std::move(invocation));
+         }
+ 
++        struct MpegStreamDelivery
++        {
++            uint32_t mpegAddr = 0u;
++            uint32_t consumed = 0u;
++            std::vector<MpegStreamCallbackEvent> events;
++            size_t event = 0u;
++            size_t callback = 0u;
++        };
++
++        // Runs the stream callbacks one after another before the demux call returns. An audio callback
++        // that returns 0 had no room for the packet: the demux must stop there and report only the bytes
++        // before it, so the game offers the packet again. Dropping it loses sound, and PCM packets of odd
++        // length also leave every following 16-bit sample misaligned, which is heard as white noise.
++        // Video is exempt because the host decoder has already taken it.
++        void continueStreamDelivery(uint8_t *rdram,
++                                    R5900Context &parent,
++                                    PS2Runtime *runtime,
++                                    const std::shared_ptr<MpegStreamDelivery> &delivery)
++        {
++            while (delivery->event < delivery->events.size())
++            {
++                const size_t index = delivery->event;
++                const MpegStreamCallbackEvent &event = delivery->events[index];
++                if (delivery->callback >= event.callbacks.size())
++                {
++                    ++delivery->event;
++                    delivery->callback = 0u;
++                    continue;
++                }
++                const MpegRegisteredCallback &callback = event.callbacks[delivery->callback++];
++                // Does not return when the callback can run.
++                dispatchGuestStreamCallback(
++                    rdram, &parent, runtime, event, callback,
++                    [rdram, runtime, delivery, index](bool accepted, R5900Context &resumed)
++                    {
++                        std::vector<MpegStreamCallbackEvent> &events = delivery->events;
++                        if (!accepted && events[index].streamType != kMpegStrM2V)
++                        {
++                            const uint32_t start = events[index].packetStart;
++                            {
++                                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
++                                auto it = g_mpeg_stub_state.playbackByMpeg.find(delivery->mpegAddr);
++                                if (it != g_mpeg_stub_state.playbackByMpeg.end())
++                                {
++                                    std::vector<MpegStreamCallbackEvent> &held = it->second.heldEvents;
++                                    held.assign(std::make_move_iterator(events.begin() + static_cast<std::ptrdiff_t>(index)),
++                                                std::make_move_iterator(events.end()));
++                                    for (MpegStreamCallbackEvent &pending : held)
++                                    {
++                                        pending.packetStart -= start;
++                                    }
++                                    it->second.heldBytes = delivery->consumed - start;
++                                }
++                            }
++                            setReturnU32(&resumed, start);
++                            return;
++                        }
++                        continueStreamDelivery(rdram, resumed, runtime, delivery);
++                    });
++            }
++            setReturnU32(&parent, delivery->consumed);
++        }
++
+         void dispatchStreamCallbacks(uint8_t *rdram,
+                                      R5900Context *ctx,
+                                      PS2Runtime *runtime,
+@@ -1642,14 +1738,48 @@ namespace ps2_stubs
+         void dispatchStreamCallbacksUnlocked(uint8_t *rdram,
+                                              R5900Context *ctx,
+                                              PS2Runtime *runtime,
+-                                             const std::vector<MpegStreamCallbackEvent> &events)
++                                             uint32_t mpegAddr,
++                                             size_t consumed,
++                                             std::vector<MpegStreamCallbackEvent> events)
+         {
++            setReturnU32(ctx, static_cast<uint32_t>(consumed));
+             if (events.empty())
+             {
+                 return;
+             }
+ 
+-            dispatchStreamCallbacks(rdram, ctx, runtime, events);
++            if (!runtime->eeScheduler().currentThread())
++            {
++                // Called from outside a guest thread: there is nobody to hand a refusal to.
++                dispatchStreamCallbacks(rdram, ctx, runtime, events);
++                return;
++            }
++
++            auto delivery = std::make_shared<MpegStreamDelivery>();
++            delivery->mpegAddr = mpegAddr;
++            delivery->consumed = static_cast<uint32_t>(consumed);
++            delivery->events = std::move(events);
++            continueStreamDelivery(rdram, *ctx, runtime, delivery);
++        }
++
++        // Offers again the packets a callback refused. Returns false when there are none.
++        bool redeliverHeldStreamEvents(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t mpegAddr)
++        {
++            std::vector<MpegStreamCallbackEvent> events;
++            uint32_t bytes = 0u;
++            {
++                std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
++                MpegPlaybackState &playback = getPlaybackState(mpegAddr);
++                if (playback.heldEvents.empty())
++                {
++                    return false;
++                }
++                events = std::move(playback.heldEvents);
++                playback.heldEvents.clear();
++                bytes = std::exchange(playback.heldBytes, 0u);
++            }
++            dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, mpegAddr, bytes, std::move(events));
++            return true;
+         }
+ 
+         void writeBlankMpegFrame(uint8_t *rdram, uint32_t destAddr, uint32_t width, uint32_t height)
+@@ -2011,11 +2141,16 @@ namespace ps2_stubs
+         const uint32_t a1_init = uVar3 + 0x118u;
+         mpegGuestWrite32(rdram, puVar4 + 0x0, a1_init);
+         mpegGuestWrite32(rdram, puVar4 + 0x4, innerSize);
+-        mpegGuestWrite32(rdram, puVar4 + 0x8, a1_init);
+-        mpegGuestWrite32(rdram, puVar4 + 0xC, a1_init);
+ 
+-        const uint32_t allocResult = runtime ? runtime->guestMalloc(0x600, 8u) : (uVar3 + 0x200u);
+-        mpegGuestWrite32(rdram, uVar3 + 0x44, allocResult);
++        // libmpeg takes this block from the caller's work area. It must not come from the game heap: nothing
++        // would ever free it, and the leftover splits the space the game needs for its next screen.
++        constexpr uint32_t kSequenceBlockSize = 0x600u;
++        const uint32_t sequenceBlock = (a1_init + 7u) & ~7u;
++        const bool sequenceBlockFits = (sequenceBlock - a1_init) + kSequenceBlockSize <= innerSize;
++        const uint32_t arenaCursor = sequenceBlockFits ? sequenceBlock + kSequenceBlockSize : a1_init;
++        mpegGuestWrite32(rdram, puVar4 + 0x8, arenaCursor);
++        mpegGuestWrite32(rdram, puVar4 + 0xC, arenaCursor);
++        mpegGuestWrite32(rdram, uVar3 + 0x44, sequenceBlockFits ? sequenceBlock : 0u);
+ 
+         // param_1[0..2] = 0; param_1[4..0xe] = 0xffffffff/0 as per decompilation
+         mpegGuestWrite32(rdram, param_1 + 0x00, 0);
+@@ -2046,20 +2181,7 @@ namespace ps2_stubs
+         mpegGuestWrite32(rdram, uVar3 + 0x94, 0xFFFFFFFFu);
+         mpegGuestWrite32(rdram, uVar3 + 0x98, 0xFFFFFFFFu);
+ 
+-        mpegGuestWrite32(rdram, 0x1717BCu, param_1);
+-
+-        static const uint32_t s_refValues[] = {
+-            0x171A50u, 0x171C58u, 0x171CC0u, 0x171D28u, 0x171D90u,
+-            0x171AB8u, 0x171B20u, 0x171B88u, 0x171BF0u};
+-        for (unsigned i = 0; i < 9u; ++i)
+-            mpegGuestWrite32(rdram, 0x171800u + i * 4u, s_refValues[i]);
+-
+-        uint32_t setDynamicRet = a1_init;
+-        if (uint8_t *p = getMemPtr(rdram, puVar4 + 8))
+-            setDynamicRet = *reinterpret_cast<uint32_t *>(p);
+-        mpegGuestWrite32(rdram, puVar4 + 12, setDynamicRet);
+-
+-        setReturnU32(ctx, setDynamicRet);
++        setReturnU32(ctx, arenaCursor);
+     }
+ 
+     void sceMpegDelete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -2081,6 +2203,10 @@ namespace ps2_stubs
+         const uint32_t mpegAddr = getRegU32(ctx, 4);
+         const uint32_t dataAddr = getRegU32(ctx, 5);
+         const uint32_t byteCount = getRegU32(ctx, 6);
++        if (redeliverHeldStreamEvents(rdram, ctx, runtime, mpegAddr))
++        {
++            return;
++        }
+ 
+         std::vector<MpegStreamCallbackEvent> callbackEvents;
+         std::vector<uint32_t> completedMpegIds;
+@@ -2093,6 +2219,7 @@ namespace ps2_stubs
+         {
+             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
++            playback.demuxCallBytes = 0u;
+             decodedBefore = playback.decodedFrames.size();
+             backpressured = mpegDemuxBackpressured(playback);
+             if (!backpressured)
+@@ -2141,8 +2268,7 @@ namespace ps2_stubs
+             });
+         }
+ 
+-        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+-        setReturnS32(ctx, static_cast<int32_t>(consumed));
++        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, mpegAddr, consumed, std::move(callbackEvents));
+     }
+ 
+     void sceMpegDemuxPssRing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -2164,6 +2290,10 @@ namespace ps2_stubs
+         const uint32_t availableBytes = getRegU32(ctx, 6);
+         const uint32_t ringBaseAddr = getRegU32(ctx, 7);
+         const uint32_t ringSize = readAbiArg4(rdram, ctx);
++        if (redeliverHeldStreamEvents(rdram, ctx, runtime, mpegAddr))
++        {
++            return;
++        }
+ 
+         std::vector<MpegStreamCallbackEvent> callbackEvents;
+         std::vector<uint32_t> completedMpegIds;
+@@ -2176,6 +2306,7 @@ namespace ps2_stubs
+         {
+             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
++            playback.demuxCallBytes = 0u;
+             decodedBefore = playback.decodedFrames.size();
+             backpressured = mpegDemuxBackpressured(playback);
+             if (!backpressured)
+@@ -2235,8 +2366,7 @@ namespace ps2_stubs
+             });
+         }
+ 
+-        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, callbackEvents);
+-        setReturnS32(ctx, static_cast<int32_t>(consumed));
++        dispatchStreamCallbacksUnlocked(rdram, ctx, runtime, mpegAddr, consumed, std::move(callbackEvents));
+     }
+ 
+     void sceMpegDispCenterOffX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -2327,8 +2457,9 @@ namespace ps2_stubs
+                 const uint64_t currentTick = runtime->eeScheduler().currentVSyncTick();
+                 const uint64_t currentTickQ32 = currentTick << 32u;
+                 const MpegDecodedFrame &nextFrame = playback.decodedFrames.front();
+-                const uint64_t frameIntervalQ32 = decodedFrameIntervalQ32(playback, nextFrame);
+-                uint64_t presentationTargetQ32 = presentationTickForFrame(playback, nextFrame, currentTickQ32);
++                const bool pal = runtime->eeScheduler().palFieldRate();
++                const uint64_t frameIntervalQ32 = decodedFrameIntervalQ32(playback, nextFrame, pal);
++                uint64_t presentationTargetQ32 = presentationTickForFrame(playback, nextFrame, currentTickQ32, pal);
+ 
+                 if (currentTickQ32 > presentationTargetQ32 && currentTickQ32 - presentationTargetQ32 >= frameIntervalQ32)
+                 {
+@@ -2532,7 +2663,7 @@ namespace ps2_stubs
+         mpegGuestWrite32(rdram, param_1 + 0x08, 0u);
+         mpegGuestWrite32(rdram, inner + 0x80, 0xFFFFFFFFu);
+         mpegGuestWrite32(rdram, inner + 0xAC, 0u);
+-        mpegGuestWrite32(rdram, 0x171904u, 0u);
++
+     }
+ 
+     void sceMpegResetDefaultPtsGap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index eeb72bc..cda77e9 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -343,6 +343,12 @@ bool PS2Memory::initialize(size_t ramSize)
+     m_path3MaskedFifo.clear();
+     m_vif1PendingPath2ImageQwc = 0u;
+     m_vif1PendingPath2DirectHl = false;
++    m_vif1InterruptHandled = false;
++    m_vif1InterruptStalled = false;
++    m_vif1InterruptPending = false;
++    m_vif1DmaWaiting = false;
++    m_vif1StalledData.clear();
++    m_vif1StalledPos = 0u;
+     resetEeTimers();
+ 
+     try
+@@ -1266,12 +1272,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                 m_path3Masked = false;
+                 if (wasPath3Masked)
+                     flushMaskedPath3Packets();
++                if (m_vif1InterruptStalled)
++                {
++                    // The reset drops whatever the stalled transfer still had to send.
++                    m_vif1InterruptStalled = false;
++                    m_vif1InterruptPending = false;
++                    m_vif1StalledData.clear();
++                    m_vif1StalledPos = 0u;
++                    if (m_vif1DmaWaiting)
++                        completeVif1Dma();
++                }
+             }
+             if (value & 0x8u) // STC
+             {
+                 vif1_regs.stat &= ~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13));
++                resumeVif1AfterInterrupt();
+             }
+             break;
++        case 0x10003C20u:
++            vif1_regs.err = value & 0x7u;
++            break;
+         case 0x10003C30u:
+             vif1_regs.mark = value & 0xFFFFu;
+             vif1_regs.stat &= ~(1u << 6); // clear MRK flag on CPU write
+@@ -1439,6 +1459,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     int tagsProcessed = 0;
+                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+                     bool stalled = false;
++                    bool chainEnded = false;
+                     if (m_stalledDrainChannel == channelBase)
+                         m_stalledDrainChannel = 0u;
+ 
+@@ -1566,7 +1587,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                         if (irq && tieEnabled)
+                             endChain = true;
+                         if (endChain)
++                        {
++                            chainEnded = true;
+                             break;
++                        }
+                     }
+ 
+                     if (stalled)
+@@ -1578,7 +1602,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
+                     m_ioRegisters[channelBase + 0x00] = chcr;
+ 
+-                    if (!chainBuf.empty())
++                    // A chain that ends without moving any data still completes, and the game waits for its interrupt.
++                    if (!chainBuf.empty() || chainEnded)
+                     {
+                         PendingTransfer pt;
+                         pt.fromScratchpad = false;
+@@ -2264,11 +2289,31 @@ void PS2Memory::processPendingTransfers()
+     }
+     if (hadVif1 && m_stalledDrainChannel != VIF1_CHANNEL)
+     {
+-        raiseDStatChannel(1u); // VIF1 channel
+-        queueCompletedDmacCause(1u);
+-        m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
+-        m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
++        if (m_vif1InterruptStalled)
++            m_vif1DmaWaiting = true;
++        else
++            completeVif1Dma();
++    }
++}
++
++void PS2Memory::completeVif1Dma()
++{
++    m_vif1DmaWaiting = false;
++    completeDmacChannel(0x10009000u, 1u);
++    m_ioRegisters[0x10009020u] = 0u;
++}
++
++uint32_t PS2Memory::consumePendingIntcCauses()
++{
++    uint32_t causes = 0u;
++    if (gs_regs.irqEvents.load(std::memory_order_relaxed) != 0u && gs_regs.irqEvents.exchange(0u) != 0u)
++        causes |= 1u << 0u; // INTC GS
++    if (m_vif1InterruptPending)
++    {
++        m_vif1InterruptPending = false;
++        causes |= 1u << 5u; // INTC VIF1
+     }
++    return causes;
+ }
+ 
+ void PS2Memory::queueCompletedDmacCause(uint32_t cause)
+@@ -2701,6 +2746,15 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+         serviceIpuDma();
+     }
+ 
++    if (address == 0x10003C00u) // VIF1_STAT; the FIFO holds data while an interrupt stalls it
++    {
++        return vif1_regs.stat | (m_vif1InterruptStalled ? (0x10u << 24) : 0u);
++    }
++    if (address == 0x10003C30u) // VIF1_MARK
++    {
++        return vif1_regs.mark;
++    }
++
+     if (address == 0x10003020u) // GIF_STAT
+     {
+         uint32_t stat = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
+@@ -2728,7 +2782,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+                 return m_ioRegisters[address];
+             }
+             // A drain parked on DMAC stall control is genuinely still running.
+-            if (address == m_stalledDrainChannel)
++            if (address == m_stalledDrainChannel || (address == 0x10009000u && m_vif1DmaWaiting))
+                 return m_ioRegisters[address];
+             if ((address & 0xFF) == 0x00)
+             {
+diff --git a/ps2xTest/src/ps2_memory_tests.cpp b/ps2xTest/src/ps2_memory_tests.cpp
+index 826aed8..81fad5e 100644
+--- a/ps2xTest/src/ps2_memory_tests.cpp
++++ b/ps2xTest/src/ps2_memory_tests.cpp
+@@ -566,6 +566,57 @@ void register_ps2_memory_tests()
+             t.IsTrue(matches, "MPG num=0 should copy 2048 bytes into VU1 code memory");
+         });
+ 
++        tc.Run("VIF1 stalls on an interrupt VIFcode until FBRST.STC when the game handles it", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++
++            std::vector<uint8_t> packet;
++            appendU32(packet, makeVifCmd(0x07u, 0u, 0x1234u) | 0x80000000u); // MARK with the interrupt bit
++            appendU32(packet, makeVifCmd(0x07u, 0u, 0x5678u) | 0x80000000u);
++            appendU32(packet, makeVifCmd(0x07u, 0u, 0x0042u));
++            appendU32(packet, 0u);
++
++            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
++            t.Equals(mem.readIORegister(0x10003C30u), 0x42u, "without a handler the whole packet runs");
++            t.Equals(mem.consumePendingIntcCauses(), 0u, "without a handler no interrupt is raised");
++
++            mem.setVif1InterruptHandled(true);
++            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
++            t.Equals(mem.readIORegister(0x10003C30u), 0x1234u, "VIF1 should stop after the first interrupt code");
++            t.IsTrue((mem.readIORegister(0x10003C00u) & 0xC00u) == 0xC00u, "VIF1_STAT should report VIS and INT");
++            t.Equals(mem.consumePendingIntcCauses(), 1u << 5u, "INTC VIF1 should be raised once");
++            t.Equals(mem.consumePendingIntcCauses(), 0u, "and only once");
++
++            mem.writeIORegister(0x10003C10u, 8u); // FBRST.STC
++            t.Equals(mem.readIORegister(0x10003C30u), 0x5678u, "STC should resume up to the next interrupt code");
++            t.Equals(mem.consumePendingIntcCauses(), 1u << 5u, "the second code raises its own interrupt");
++            mem.writeIORegister(0x10003C10u, 8u);
++            t.Equals(mem.readIORegister(0x10003C30u), 0x42u, "the rest of the packet should run");
++            t.IsFalse(mem.isVif1InterruptStalled(), "VIF1 should be running again");
++        });
++
++        tc.Run("VIF1 DMA stays busy while an interrupt VIFcode stalls it", [](TestCase &t)
++        {
++            PS2Memory mem;
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            mem.setVif1InterruptHandled(true);
++
++            const uint32_t words[4] = {0x80000000u, 0u, 0u, 0x07000077u};
++            std::memcpy(mem.m_rdram + 0x1000u, words, sizeof(words));
++            mem.writeIORegister(0x10009010u, 0x1000u);
++            mem.writeIORegister(0x10009020u, 1u);
++            mem.writeIORegister(0x10009000u, 0x101u);
++            t.IsTrue((mem.readIORegister(0x10009000u) & 0x100u) != 0u, "STR should stay set while stalled");
++            t.IsTrue(mem.consumeCompletedDmacCauses().empty(), "the channel should not complete while stalled");
++
++            mem.writeIORegister(0x10003C10u, 8u);
++            t.IsTrue((mem.readIORegister(0x10009000u) & 0x100u) == 0u, "STR should clear once the data is consumed");
++            const std::vector<uint32_t> causes = mem.consumeCompletedDmacCauses();
++            t.IsTrue(causes.size() == 1u && causes[0] == 1u, "the VIF1 channel should complete exactly once");
++            t.Equals(mem.readIORegister(0x10003C30u), 0x77u, "the tail of the packet should run");
++        });
++
+         tc.Run("VIF0 MPG masks and wraps micro memory addresses", [](TestCase &t)
+         {
+             PS2Memory mem;
+@@ -3111,6 +3162,31 @@ void register_ps2_memory_tests()
+                 t.Equals(causes[0], 9u, "SPR_TO completion should use DMAC cause 9");
+         });
+ 
++        tc.Run("DMA chain with no data still completes and raises its channel interrupt", [](TestCase &t)
++        {
++            for (const auto &[channel, cause] : {std::pair<uint32_t, uint32_t>{0x1000A000u, 2u}, {0x10009000u, 1u}})
++            {
++                PS2Memory mem;
++                t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++                size_t packets = 0u;
++                mem.setGifPacketCallback([&](const uint8_t *, uint32_t) { ++packets; });
++
++                constexpr uint32_t kTag = 0x00028000u;
++                const uint32_t endTag[4] = {0x70000000u, 0u, 0u, 0u};
++                std::memcpy(mem.getRDRAM() + kTag, endTag, sizeof(endTag));
++
++                mem.writeIORegister(channel + 0x20u, 0u);
++                mem.writeIORegister(channel + 0x30u, kTag);
++                mem.writeIORegister(channel + 0x00u, 0x184u);
++
++                t.IsTrue((mem.readIORegister(channel) & 0x100u) == 0u, "an empty chain should clear CHCR.STR");
++                t.Equals(packets, static_cast<size_t>(0u), "an empty chain should not send GIF data");
++                const std::vector<uint32_t> causes = mem.consumeCompletedDmacCauses();
++                t.Equals(causes.size(), static_cast<size_t>(1u), "an empty chain should queue one DMAC completion");
++                if (!causes.empty())
++                    t.Equals(causes[0], cause, "the completion should use the channel's DMAC cause");
++            }
++        });
+         tc.Run("sceDmaReset re-enables DMAC DMAE", [](TestCase &t)
+         {
+             PS2Runtime runtime;
+diff --git a/ps2xTest/src/ps2_runtime_expansion_tests.cpp b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
+index e0e7b85..adcc7a3 100644
+--- a/ps2xTest/src/ps2_runtime_expansion_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_expansion_tests.cpp
+@@ -239,6 +239,47 @@ namespace
+         runtime->requestStop();
+     }
+ 
++    constexpr uint32_t kMpegRefuseMainPc = 0x00126000u;
++    constexpr uint32_t kMpegRefuseResumePc = 0x00126010u;
++    constexpr uint32_t kMpegRefuseCallbackPc = 0x00126020u;
++    constexpr uint32_t kMpegRefuseHandle = 0x00123000u;
++    constexpr uint32_t kMpegRefusePacket = 0x00129000u;
++    std::vector<uint32_t> gMpegRefuseDataAddr;
++    std::vector<uint32_t> gMpegRefuseDemuxResult;
++    uint32_t gMpegRefusePacketSize = 0u;
++
++    // Has no room the first time, like a game whose audio ring is full.
++    void testMpegRefuseOnceCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
++    {
++        uint32_t dataAddr = 0u;
++        std::memcpy(&dataAddr, rdram + ::getRegU32(ctx, 5) + 0x08u, sizeof(dataAddr));
++        gMpegRefuseDataAddr.push_back(dataAddr);
++        setRegU32(*ctx, 2, gMpegRefuseDataAddr.size() > 1u ? 1u : 0u);
++        ctx->pc = 0u;
++    }
++
++    void testMpegRefuseDemux(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        setRegU32(*ctx, 4, kMpegRefuseHandle);
++        setRegU32(*ctx, 5, kMpegRefusePacket);
++        setRegU32(*ctx, 6, gMpegRefusePacketSize);
++        setRegU32(*ctx, 7, kMpegRefusePacket);
++        setRegU32(*ctx, 8, gMpegRefusePacketSize);
++        ctx->pc = kMpegRefuseResumePc;
++        ps2_stubs::sceMpegDemuxPssRing(rdram, ctx, runtime);
++    }
++
++    void testMpegRefuseResume(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        gMpegRefuseDemuxResult.push_back(::getRegU32(ctx, 2));
++        if (gMpegRefuseDemuxResult.size() < 2u)
++        {
++            testMpegRefuseDemux(rdram, ctx, runtime);
++            return;
++        }
++        ctx->pc = 0u;
++        runtime->requestStop();
++    }
+     void testStopAfterMpegCallback(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         ctx->pc = 0u;
+@@ -429,6 +470,27 @@ void register_ps2_runtime_expansion_tests()
+                      "callee should still execute normally");
+         });
+ 
++        tc.Run("dispatchGuestBranch does not take an unfinished recursive call for a return", [](TestCase &t)
++        {
++            PS2Runtime runtime;
++            // Goes back to its own entry through the dispatcher, as a recursive call does when it is interrupted.
++            runtime.registerFunction(0x3000u, [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *rt)
++            {
++                ctx->pc = 0x3000u;
++                (void)rt->dispatchGuestBranch(rdram, ctx, 0x3000u, 0x3010u, 0x3018u,
++                                              PS2Runtime::GuestBranchKind::DirectJump, "test-recursion");
++            });
++
++            R5900Context ctx{};
++            ctx.pc = 0x2000u;
++            const bool returned = runtime.dispatchGuestBranch(
++                nullptr, &ctx, 0x3000u, 0x2000u, 0x2008u,
++                PS2Runtime::GuestBranchKind::DirectCall, "test-jal");
++
++            t.IsFalse(returned, "the caller must not go on: the call has not finished");
++            t.Equals(ctx.pc, 0x3000u, "the dispatcher continues at the entry of the function");
++        });
++
+         tc.Run("dispatchGuestBranch jump returns to central dispatcher without nesting", [](TestCase &t)
+         {
+             PS2Runtime runtime;
+@@ -769,6 +831,71 @@ void register_ps2_runtime_expansion_tests()
+             runtime.requestStop();
+         });
+ 
++        tc.Run("sceMpegCreate leaves the game heap untouched", [](TestCase &t)
++        {
++            constexpr uint32_t kMpegAddr = 0x00120000u;
++            constexpr uint32_t kWorkAddr = 0x00130000u;
++            constexpr uint32_t kWorkSize = 0x2000u;
++            constexpr uint32_t kHeapSize = 0x00100000u;
++
++            PS2Runtime runtime;
++            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
++            runtime.configureGuestHeap(0x00800000u, 0x00800000u + kHeapSize);
++
++            R5900Context ctx{};
++            setRegU32(ctx, 4, kMpegAddr);
++            setRegU32(ctx, 5, kWorkAddr);
++            setRegU32(ctx, 6, kWorkSize);
++            ps2_stubs::sceMpegCreate(rdram.data(), &ctx, &runtime);
++
++            const uint32_t cursor = ::getRegU32(&ctx, 2);
++            uint32_t sequenceBlock = 0u;
++            std::memcpy(&sequenceBlock, rdram.data() + kWorkAddr + 0x44u, sizeof(sequenceBlock));
++            t.IsTrue(sequenceBlock > kWorkAddr && sequenceBlock + 0x600u <= cursor,
++                     "the internal block should come from the work area and be accounted for");
++            t.IsTrue(cursor <= kWorkAddr + kWorkSize, "the cursor should stay inside the work area");
++            t.IsTrue(runtime.guestMalloc(kHeapSize, 16u) != 0u,
++                     "the whole heap should still be available to the game");
++        });
++
++        tc.Run("sceMpegDemuxPssRing offers a refused audio packet again", [](TestCase &t)
++        {
++            PS2Runtime runtime;
++            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
++            ps2_stubs::resetMpegStubState();
++            gMpegRefuseDataAddr.clear();
++            gMpegRefuseDemuxResult.clear();
++
++            const std::vector<uint8_t> packet = {
++                0x00u, 0x00u, 0x01u, 0xBDu, 0x00u, 0x08u, 0x80u, 0x00u, 0x00u, 1u, 2u, 3u, 4u, 5u};
++            std::memcpy(rdram.data() + kMpegRefusePacket, packet.data(), packet.size());
++            gMpegRefusePacketSize = static_cast<uint32_t>(packet.size());
++
++            runtime.registerFunction(kMpegRefuseMainPc, &testMpegRefuseDemux);
++            runtime.registerFunction(kMpegRefuseResumePc, &testMpegRefuseResume);
++            runtime.registerFunction(kMpegRefuseCallbackPc, &testMpegRefuseOnceCallback);
++
++            R5900Context addCtx{};
++            setRegU32(addCtx, 4, kMpegRefuseHandle);
++            setRegU32(addCtx, 5, 2u);
++            setRegU32(addCtx, 7, kMpegRefuseCallbackPc);
++            ps2_stubs::sceMpegAddStrCallback(rdram.data(), &addCtx, &runtime);
++
++            R5900Context mainCtx{};
++            mainCtx.pc = kMpegRefuseMainPc;
++            runtime.eeScheduler().reset(rdram.data(), mainCtx);
++            runtime.eeScheduler().run();
++
++            t.Equals(gMpegRefuseDataAddr.size(), static_cast<size_t>(2u), "the refused packet should be offered again");
++            if (gMpegRefuseDataAddr.size() == 2u)
++                t.Equals(gMpegRefuseDataAddr[1], gMpegRefuseDataAddr[0], "the second offer should be the same packet");
++            t.Equals(gMpegRefuseDemuxResult.size(), static_cast<size_t>(2u), "both demux calls should return");
++            if (gMpegRefuseDemuxResult.size() == 2u)
++            {
++                t.Equals(gMpegRefuseDemuxResult[0], 0u, "a refused packet should not count as consumed");
++                t.Equals(gMpegRefuseDemuxResult[1], gMpegRefusePacketSize, "an accepted packet should be consumed");
++            }
++        });
+         tc.Run("sceMpegGetPicture blocks as a typed scheduler wait and resumes on EOF", [](TestCase &t)
+         {
+             PS2Runtime runtime;
+@@ -1078,6 +1205,51 @@ void register_ps2_runtime_expansion_tests()
+             t.Equals(room, 0u, "vfprintf should consume _w");
+         });
+ 
++        tc.Run("MMI permutations place every element where the EE does", [](TestCase &t) {
++            // Halfword n of rt is 0x1n and of rs 0x2n, so each result spells out its sources, low to high.
++            const __m128i rt = _mm_setr_epi16(0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17);
++            const __m128i rs = _mm_setr_epi16(0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27);
++            auto same = [&](__m128i got, __m128i want, const char *name) {
++                t.IsTrue(_mm_movemask_epi8(_mm_cmpeq_epi8(got, want)) == 0xFFFF, name);
++            };
++            same(PS2_PINTH(rs, rt), _mm_setr_epi16(0x10, 0x24, 0x11, 0x25, 0x12, 0x26, 0x13, 0x27), "PINTH");
++            same(PS2_PINTEH(rs, rt), _mm_setr_epi16(0x10, 0x20, 0x12, 0x22, 0x14, 0x24, 0x16, 0x26), "PINTEH");
++            same(PS2_PEXEH(rt), _mm_setr_epi16(0x12, 0x11, 0x10, 0x13, 0x16, 0x15, 0x14, 0x17), "PEXEH");
++            same(PS2_PREVH(rt), _mm_setr_epi16(0x13, 0x12, 0x11, 0x10, 0x17, 0x16, 0x15, 0x14), "PREVH");
++            same(PS2_PEXCH(rt), _mm_setr_epi16(0x10, 0x12, 0x11, 0x13, 0x14, 0x16, 0x15, 0x17), "PEXCH");
++            const __m128i w = _mm_setr_epi32(0xA, 0xB, 0xC, 0xD);
++            same(PS2_PEXEW(w), _mm_setr_epi32(0xC, 0xB, 0xA, 0xD), "PEXEW");
++            same(PS2_PEXCW(w), _mm_setr_epi32(0xA, 0xC, 0xB, 0xD), "PEXCW");
++            same(PS2_PROT3W(w), _mm_setr_epi32(0xB, 0xC, 0xA, 0xD), "PROT3W");
++            same(PS2_PABSW(_mm_setr_epi32(-5, 5, INT32_MIN, 0)), _mm_setr_epi32(5, 5, INT32_MAX, 0), "PABSW saturates");
++
++            // Shrek 2 packs a VU1 routine number into the w of a matrix row with PSRLW + PINTEH.
++            const __m128i row = _mm_setr_epi32(0x3F800000, 0, 0, 0);
++            const __m128i packed = PS2_PCPYLD(PS2_PEXTLW(_mm_setr_epi32(0x18, 0, 0, 0), _mm_unpackhi_epi64(row, row)), row);
++            same(PS2_PINTEH(_mm_srli_epi32(row, 16), packed), _mm_setr_epi32(0x3F800000, 0, 0, 0x18), "row + header");
++        });
++
++        tc.Run("VU0 macro mode keeps the sign and zero of each lane and the clip bits", [](TestCase &t) {
++            // x negative, y zero, z positive, w negative
++            const __m128 value = _mm_setr_ps(-2.0f, 0.0f, 3.0f, -4.0f);
++            t.Equals(ps2_vu_mac_flags(value, 0xFu), 0x94u, "sign of x and w, zero of y");
++            t.Equals(ps2_vu_mac_flags(value, 0x8u), 0x80u, "only the lanes that are written count");
++
++            const __m128 point = _mm_setr_ps(5.0f, -5.0f, 1.0f, 0.0f);
++            t.Equals(ps2_vu_clip(0u, point, _mm_set1_ps(2.0f)), 0x09u, "+x is bit 0 and -y is bit 3");
++            t.Equals(ps2_vu_clip(0u, point, _mm_set1_ps(-2.0f)), 0x09u, "the limit is the absolute value of w");
++            t.Equals(ps2_vu_clip(0x3Fu, point, _mm_set1_ps(9.0f)), 0xFC0u, "older results move up six bits");
++        });
++
++        tc.Run("PMULTH spreads its eight products over LO, HI and rd", [](TestCase &t) {
++            R5900Context ctx{};
++            const __m128i rs = _mm_setr_epi16(1, 2, -3, 4, 5, -6, 7, 300);
++            const __m128i rd = PS2_PMULTH(&ctx, rs, _mm_set1_epi16(1000));
++            t.IsTrue(_mm_movemask_epi8(_mm_cmpeq_epi32(rd, _mm_setr_epi32(1000, -3000, 5000, 7000))) == 0xFFFF, "rd: products 0, 2, 4, 6");
++            t.IsTrue(uint32_t(ctx.lo >> 32) == 2000u && uint32_t(ctx.hi >> 32) == 4000u, "LO/HI upper words: products 1 and 3");
++            t.IsTrue(int32_t(ctx.lo1 >> 32) == -6000 && uint32_t(ctx.hi1 >> 32) == 300000u, "LO1/HI1 upper words: products 5 and 7");
++        });
++
+         tc.Run("PMFHL and PMTHL move 32-bit words between HI/LO pipelines and a GPR", [](TestCase &t)
+         {
+             // MULTU leaves a 64-bit product split across LO/HI; libgcc's soft-double multiply reads it

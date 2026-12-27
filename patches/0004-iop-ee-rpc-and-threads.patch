@@ -1,0 +1,1300 @@
+diff --git a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
+index da2bcbf..7e357b9 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_host.h
++++ b/ps2xIOP/include/ps2x/iop/iop_host.h
+@@ -5,6 +5,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <string>
+ #include <string_view>
+ 
+@@ -114,6 +115,16 @@ namespace ps2x::iop
+                                   size_t &bytesRead) = 0;
+         virtual void closeHostFile(uint64_t handle) = 0;
+ 
++        // Sectors of a file whose position the EE got from its own sceCdSearchFile and may hand to a module.
++        // False when no such file covers them; the modules' own view of the disc is used then.
++        virtual bool readEeDiscSectors(uint32_t lsn, uint32_t sectors, void *destination)
++        {
++            (void)lsn;
++            (void)sectors;
++            (void)destination;
++            return false;
++        }
++
+         virtual int32_t memoryCard(const MemoryCardRequest &request) = 0;
+ 
+         virtual bool hasGuestFunction(uint32_t address) const = 0;
+@@ -137,6 +148,24 @@ namespace ps2x::iop
+             return false;
+         }
+ 
++        // IOP -> EE RPC (an IRX calling a server the game registered with sceSifRegisterRpc).
++        using EeRpcReply = std::function<void(const void *reply, size_t size)>;
++        virtual bool hasEeRpcServer(uint32_t sid) const
++        {
++            (void)sid;
++            return false;
++        }
++        // Queues the call for the EE thread that serves sid; reply runs once its function has returned.
++        virtual bool callEeRpc(uint32_t sid, uint32_t function, const void *data, size_t size, EeRpcReply reply)
++        {
++            (void)sid;
++            (void)function;
++            (void)data;
++            (void)size;
++            (void)reply;
++            return false;
++        }
++
+         virtual void log(LogLevel level, std::string_view message) = 0;
+     };
+ }
+diff --git a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+index 3c39b7e..f38b1b6 100644
+--- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -29,6 +29,7 @@ namespace ps2x::iop
+         // Returns the id of the physical IRX whose image contains the IOP address, or -1.
+         [[nodiscard]] int32_t findModuleByAddress(uint32_t iopAddress) const noexcept;
+         void runEeCycles(uint64_t eeCycles) noexcept;
++        [[nodiscard]] uint64_t takeRpcEeCycles() noexcept;
+ 
+         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
+         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.cpp b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+index b553336..1b8c354 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.cpp
++++ b/ps2xIOP/src/emulator/core/iop_kernel.cpp
+@@ -718,6 +718,28 @@ namespace ps2x::iop::detail
+         cpu.yielded = true;
+     }
+ 
++    bool IopKernel::waitRpcReply(uint32_t token, IopCpuState &cpu)
++    {
++        if (m_currentThread == nullptr)
++            return false;
++        m_currentThread->state = IopThreadState::RpcReply;
++        m_currentThread->waitId = static_cast<int>(token);
++        cpu.yielded = true;
++        return true;
++    }
++
++    void IopKernel::completeRpcWait(uint32_t token)
++    {
++        for (auto &[id, thread] : m_threads)
++        {
++            if (thread.state == IopThreadState::RpcReply && thread.waitId == static_cast<int>(token))
++            {
++                thread.state = IopThreadState::Ready;
++                thread.waitId = 0;
++            }
++        }
++    }
++
+     void IopKernel::delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu)
+     {
+         if (m_currentThread == nullptr)
+diff --git a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
+index 96a5dd2..f5bf695 100644
+--- a/ps2xIOP/src/emulator/core/iop_kernel.h
++++ b/ps2xIOP/src/emulator/core/iop_kernel.h
+@@ -19,6 +19,7 @@ namespace ps2x::iop::detail
+         Delay,
+         Semaphore,
+         EventFlag,
++        RpcReply,
+         Suspended,
+         Dead,
+     };
+@@ -63,6 +64,9 @@ namespace ps2x::iop::detail
+         [[nodiscard]] bool setInternalEventFlag(int id, uint32_t bits);
+ 
+         void sleepCurrent(IopCpuState &cpu);
++        // Blocks the running thread until completeRpcWait(token); false outside a thread.
++        bool waitRpcReply(uint32_t token, IopCpuState &cpu);
++        void completeRpcWait(uint32_t token);
+         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
+ 
+         [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
+diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
+index 0baa4ca..7021c38 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.cpp
++++ b/ps2xIOP/src/emulator/iop_emulator.cpp
+@@ -110,11 +110,15 @@ namespace ps2x::iop::detail
+               intrman(memory),
+               dmacman(memory),
+               timrman(),
+-              ioman(memory),
++              ioman(host, memory),
+               cpuCore(memory),
+               imports(memory),
+               loadcore(memory, imports)
+         {
++            rpc.setClock([this]()
++                         { return totalCycles; });
++            rpc.setCallbackScheduler([this](uint32_t function, uint32_t gp, uint32_t argument)
++                                     { pendingGuestCallbacks.emplace(totalCycles, ScheduledGuestCallback{function, gp, argument}); });
+             reset();
+         }
+ 
+@@ -139,6 +143,7 @@ namespace ps2x::iop::detail
+             spu2Output.clear();
+             totalInstructions = 0;
+             eeCycleCarry = 0;
++            rpcLeadCycles = 0;
+             activeCpu = nullptr;
+             lastError.clear();
+             servicingDmaInterrupts = false;
+@@ -683,6 +688,7 @@ namespace ps2x::iop::detail
+         // a more urgent thread is still iterating (CRI's PSM thread then calls through a freed vtable).
+         RpcResult handleRpc(const RpcRequest &request)
+         {
++            const uint64_t startCycle = totalCycles;
+             const int priority = rpc.serverPriority(request.sid);
+             // The request arrives as a SIF interrupt, so a thread stopped inside CpuSuspendIntr also keeps the
+             // server out until it re-enables interrupts, whatever its priority.
+@@ -692,7 +698,9 @@ namespace ps2x::iop::detail
+             const uint64_t giveUp = totalCycles + kIopClockHz; // a busy-looping thread must not hang the EE
+             while (mustWait() && totalCycles < giveUp)
+                 runCycles(kSliceCycles);
+-            return rpc.handleRpc(request, *this);
++            RpcResult result = rpc.handleRpc(request, *this);
++            rpcLeadCycles += totalCycles - startCycle;
++            return result;
+         }
+ 
+         void advanceSpu2()
+@@ -880,6 +888,8 @@ namespace ps2x::iop::detail
+         std::vector<int16_t> spu2Output;
+         uint64_t totalInstructions = 0;
+         uint64_t eeCycleCarry = 0;
++        // IOP time spent inside synchronous RPC calls, which the EE clock has not reached yet.
++        uint64_t rpcLeadCycles = 0;
+         CpuState *activeCpu = nullptr;
+         std::string lastError;
+         bool servicingDmaInterrupts = false;
+@@ -937,6 +947,11 @@ namespace ps2x::iop::detail
+             m_impl->runCycles(iopCycles);
+     }
+ 
++    uint64_t IopEmulator::takeRpcEeCycles() noexcept
++    {
++        return std::exchange(m_impl->rpcLeadCycles, 0u) * 8u;
++    }
++
+     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
+     {
+         return m_impl->handleRpc(request);
+diff --git a/ps2xIOP/src/emulator/iop_emulator.h b/ps2xIOP/src/emulator/iop_emulator.h
+index d016e0e..385e785 100644
+--- a/ps2xIOP/src/emulator/iop_emulator.h
++++ b/ps2xIOP/src/emulator/iop_emulator.h
+@@ -26,6 +26,8 @@ namespace ps2x::iop::detail
+         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
+         [[nodiscard]] int32_t findModuleByAddress(uint32_t address) const noexcept;
+         void runEeCycles(uint64_t eeCycles) noexcept;
++        // EE cycles the IOP has run ahead inside synchronous RPC calls since the last query.
++        [[nodiscard]] uint64_t takeRpcEeCycles() noexcept;
+         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
+         void onSifTransfer(const SifTransfer &transfer);
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+index a95a463..37cdf4b 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
++++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
+@@ -21,6 +21,7 @@ namespace ps2x::iop::detail
+     void IopRpcBridge::reset()
+     {
+         m_servers.clear();
++        m_eeCalls.clear(); // tokens keep counting, so a late reply cannot match a new call
+         m_nextDmaId = 1u;
+         m_sifInitialized = false;
+     }
+@@ -71,7 +72,8 @@ namespace ps2x::iop::detail
+             for (uint32_t i = 0u; i < descriptorCount; ++i)
+             {
+                 const uint32_t source = descriptorWords[i * 4u + 0u];
+-                const uint32_t destination = descriptorWords[i * 4u + 1u];
++                // The EE DMA controller works in quadwords: the low four bits of the address are always 0.
++                const uint32_t destination = descriptorWords[i * 4u + 1u] & ~0xFu;
+                 const int32_t signedSize = static_cast<int32_t>(descriptorWords[i * 4u + 2u]);
+                 if (signedSize <= 0)
+                     continue;
+@@ -148,10 +150,14 @@ namespace ps2x::iop::detail
+         case 10:
+         case 11:
+         case 14: // InitRpc
+-        case 15:
+-        case 16:
+             setV0(0);
+             return true;
++        case 15: // sceSifBindRpc
++            bindEeRpc(cpu);
++            return true;
++        case 16: // sceSifCallRpc
++            callEeRpc(cpu);
++            return true;
+         case 12: // sceSifSendCmd
+         case 13: // isceSifSendCmd
+         {
+@@ -231,8 +237,11 @@ namespace ps2x::iop::detail
+             setV0(server.serverData);
+             return true;
+         }
+-        case 18:
+-            setV0(0);
++        case 18: // sceSifCheckStatRpc
++            setV0(std::any_of(m_eeCalls.begin(), m_eeCalls.end(), [&](const auto &call)
++                              { return call.second.client == cpu.gpr[4]; })
++                      ? 1u
++                      : 0u);
+             return true;
+         case 19: // SetRpcQueue
+             setV0(cpu.gpr[4]);
+@@ -290,6 +299,86 @@ namespace ps2x::iop::detail
+         }
+     }
+ 
++    namespace
++    {
++        // SifRpcClientData_t: header (packet, id, semaphore, mode), command, buffer, cancel buffer,
++        // end function, end argument, server.
++        constexpr uint32_t kClientServerOffset = 0x24u;
++        constexpr uint32_t kRpcNoWait = 1u;
++        constexpr uint64_t kBindRetryCycles = 36864u; // about 1 ms of IOP time
++        constexpr uint32_t kMaxEeRpcSize = 0x10000u;
++    }
++
++    void IopRpcBridge::bindEeRpc(IopCpuState &cpu)
++    {
++        // Callers retry until the client has a server, so an EE server registered later is found too.
++        const uint32_t client = cpu.gpr[4];
++        const uint32_t sid = cpu.gpr[5];
++        const bool found = m_host.hasEeRpcServer(sid);
++        m_memory.write32(client + kClientServerOffset, found ? sid : 0u);
++        cpu.gpr[2] = 0u;
++        // The real call sleeps until the EE answers. Without that, a retry loop would hold the IOP and keep
++        // the RPC servers (which the EE may be waiting for) from running.
++        if (!found && m_clock)
++            m_kernel.delayCurrentUntil(m_clock() + kBindRetryCycles, cpu);
++    }
++
++    void IopRpcBridge::callEeRpc(IopCpuState &cpu)
++    {
++        const uint32_t stackPointer = cpu.gpr[29];
++        const uint32_t client = cpu.gpr[4];
++        const uint32_t mode = cpu.gpr[6];
++        const uint32_t send = cpu.gpr[7];
++        const uint32_t sendSize = m_memory.read32(stackPointer + 16u);
++        EeCall call;
++        call.client = client;
++        call.receive = m_memory.read32(stackPointer + 20u);
++        call.receiveSize = m_memory.read32(stackPointer + 24u);
++        call.endFunction = m_memory.read32(stackPointer + 28u);
++        call.endArgument = m_memory.read32(stackPointer + 32u);
++        call.gp = cpu.gpr[28];
++
++        const uint32_t sid = m_memory.read32(client + kClientServerOffset);
++        std::vector<uint8_t> data(std::min(sendSize, kMaxEeRpcSize));
++        if (sid == 0u || sendSize > kMaxEeRpcSize ||
++            (!data.empty() && !m_memory.readRam(send, data.data(), data.size())))
++        {
++            cpu.gpr[2] = static_cast<uint32_t>(-1);
++            return;
++        }
++
++        const uint32_t token = m_nextEeCall++;
++        m_eeCalls[token] = call;
++        const auto reply = [this, token](const void *bytes, size_t size)
++        {
++            finishEeRpc(token, bytes, size);
++        };
++        if (!m_host.callEeRpc(sid, cpu.gpr[5], data.data(), data.size(), reply))
++        {
++            m_eeCalls.erase(token);
++            cpu.gpr[2] = static_cast<uint32_t>(-1);
++            return;
++        }
++        cpu.gpr[2] = 0u;
++        if ((mode & kRpcNoWait) == 0u)
++            (void)m_kernel.waitRpcReply(token, cpu);
++    }
++
++    void IopRpcBridge::finishEeRpc(uint32_t token, const void *reply, size_t size)
++    {
++        const auto found = m_eeCalls.find(token);
++        if (found == m_eeCalls.end())
++            return;
++        const EeCall call = found->second;
++        m_eeCalls.erase(found);
++        const size_t copySize = std::min<size_t>(size, call.receiveSize);
++        if (reply != nullptr && call.receive != 0u && copySize != 0u)
++            (void)m_memory.writeRam(call.receive, reply, copySize);
++        if (call.endFunction != 0u && m_scheduleCallback)
++            m_scheduleCallback(call.endFunction, call.gp, call.endArgument);
++        m_kernel.completeRpcWait(token);
++    }
++
+     RpcResult IopRpcBridge::handleRpc(const RpcRequest &request, IopGuestExecutor &executor)
+     {
+         RpcResult result{};
+diff --git a/ps2xIOP/src/emulator/services/iop_rpc.h b/ps2xIOP/src/emulator/services/iop_rpc.h
+index 698b3eb..750d1ea 100644
+--- a/ps2xIOP/src/emulator/services/iop_rpc.h
++++ b/ps2xIOP/src/emulator/services/iop_rpc.h
+@@ -4,7 +4,9 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <unordered_map>
++#include <utility>
+ 
+ namespace ps2x::iop
+ {
+@@ -57,6 +59,11 @@ namespace ps2x::iop::detail
+         [[nodiscard]] int serverPriority(uint32_t sid) const noexcept;
+         [[nodiscard]] size_t serverCount() const noexcept { return m_servers.size(); }
+ 
++        // Runs an IRX callback (function, gp, argument) on the IOP; used for the end function of sceSifCallRpc.
++        using CallbackScheduler = std::function<void(uint32_t, uint32_t, uint32_t)>;
++        void setCallbackScheduler(CallbackScheduler scheduler) { m_scheduleCallback = std::move(scheduler); }
++        void setClock(std::function<uint64_t()> clock) { m_clock = std::move(clock); }
++
+     private:
+         struct RpcServer
+         {
+@@ -71,6 +78,25 @@ namespace ps2x::iop::detail
+             int priority = -1;
+         };
+ 
++        struct EeCall
++        {
++            uint32_t client = 0;
++            uint32_t receive = 0;
++            uint32_t receiveSize = 0;
++            uint32_t endFunction = 0;
++            uint32_t endArgument = 0;
++            uint32_t gp = 0;
++        };
++
++        void bindEeRpc(IopCpuState &cpu);
++        void callEeRpc(IopCpuState &cpu);
++        void finishEeRpc(uint32_t token, const void *reply, size_t size);
++
++        std::unordered_map<uint32_t, EeCall> m_eeCalls;
++        uint32_t m_nextEeCall = 1u;
++        CallbackScheduler m_scheduleCallback;
++        std::function<uint64_t()> m_clock;
++
+         IopHost &m_host;
+         IopMemory &m_memory;
+         IopKernel &m_kernel;
+diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
+index 58ae756..095972a 100644
+--- a/ps2xIOP/src/iop_subsystem.cpp
++++ b/ps2xIOP/src/iop_subsystem.cpp
+@@ -169,6 +169,11 @@ namespace ps2x::iop
+         return m_impl->emulator.findModuleByAddress(iopAddress);
+     }
+ 
++    uint64_t IopSubsystem::takeRpcEeCycles() noexcept
++    {
++        return m_impl->emulator.takeRpcEeCycles();
++    }
++
+     void IopSubsystem::runEeCycles(uint64_t eeCycles) noexcept
+     {
+         m_impl->emulator.runEeCycles(eeCycles);
+diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
+index 06d1dc1..34bdbd7 100644
+--- a/ps2xRuntime/include/ps2_runtime.h
++++ b/ps2xRuntime/include/ps2_runtime.h
+@@ -385,8 +385,9 @@ public:
+     uint32_t guestHeapEnd() const;
+     uint32_t guestHeapLimit() const;
+     uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
+-    // Keeps async callback stacks out of [base, end), e.g. a main-thread stack placed at the top of RAM.
+-    void excludeAsyncCallbackStackRange(uint32_t base, uint32_t end);
++    // The heap may grow up to the main thread stack when crt0 places that stack at the top of RAM.
++    void setMainStackRange(uint32_t base, uint32_t end);
++    uint32_t guestHeapCeiling() const;
+ 
+     void drainCompletedDmacHandlers(uint8_t *rdram);
+ 
+@@ -485,6 +486,7 @@ private:
+     [[nodiscard]] ps2x::iop::RpcResult handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request);
+     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
+     void advanceIopEeCycles(uint64_t eeCycles) noexcept;
++    [[nodiscard]] uint64_t takeIopRpcEeCycles() noexcept;
+     void resetIop();
+ 
+     friend class PS2IopTransport;
+@@ -504,6 +506,8 @@ private:
+     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
+     R5900Context m_cpuContext;
+     std::unique_ptr<EeScheduler> m_eeScheduler;
++    // A generated function is returning to the dispatcher before its end; ctx->pc says where to continue.
++    bool m_guestUnwinding = false;
+     mutable std::mutex m_eeKernelStateMutex;
+     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
+     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;
+@@ -516,8 +520,8 @@ private:
+     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
+     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
+     bool m_guestHeapConfigured = false;
+-    uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
+-    uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
++    uint32_t m_guestHeapCeiling = 0x01F00000u;
++    uint32_t m_asyncCallbackStackTop = 0x00100000u;
+ 
+     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
+     std::atomic<uint32_t> m_missingFunctionReports{0};
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index cfacd16..72faa30 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -299,11 +299,21 @@ public:
+     int resumeThread(int id, bool interruptSafe);
+     void sleepCurrent();
+     int wakeupThread(int id, bool interruptSafe);
++    // iWakeupThread as the kernel does it: waking the interrupted thread itself is remembered.
++    int wakeupThreadFromInterrupt(int id);
+     int cancelWakeup(int id);
+     int changePriority(int id, int priority, bool interruptSafe, int &oldPriority);
+     int rotateReadyQueue(int priority, bool interruptSafe);
+     int releaseWait(int id, bool interruptSafe);
+     void transferIfRequested(bool interruptSafe);
++    // Tail-call variants for hot paths. They leave the transfer pending instead of throwing, which on Windows
++    // costs far more than the work around it. The caller must return at once: dispatchGuestBranch() then
++    // unwinds the generated code through its normal return path.
++    void requestTailTransfer(bool interruptSafe);
++    void invokeCurrentTail(GuestInvocation invocation);
++    [[nodiscard]] bool tailTransferPending() const noexcept { return m_tailTransferPending; }
++    // For callers that cannot return to the dispatcher: turns a pending transfer into the exception.
++    void throwPendingTailTransfer();
+ 
+     int createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option);
+     int deleteSemaphore(int id, bool interruptSafe);
+@@ -322,6 +332,8 @@ public:
+     int cancelAlarm(int id);
+     void queueInvocation(GuestInvocation invocation);
+     [[noreturn]] void invokeCurrent(GuestInvocation invocation);
++    void pushCurrentInvocation(GuestInvocation invocation);
++    [[nodiscard]] bool yieldForReschedule(bool interruptSafe);
+     [[noreturn]] void invokeCurrentSequence(std::vector<GuestInvocation> invocations);
+     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
+     [[nodiscard]] uint32_t invocationStackTop();
+@@ -339,6 +351,10 @@ public:
+     void dispatchIrq(bool dmac, uint32_t cause);
+     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
+     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
++    // Field rate of the selected CRT mode: 50 Hz for PAL, 60 Hz otherwise. Applies from the next vblank.
++    void setPalFieldRate(bool pal) noexcept;
++    [[nodiscard]] bool palFieldRate() const noexcept;
++    [[nodiscard]] uint64_t vblankPeriodCycles() const noexcept;
+     uint32_t setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp);
+ 
+     [[noreturn]] void waitVSync(uint64_t afterTick, int fixedResult = -1, std::function<void(R5900Context &)> completion = {});
+@@ -450,6 +466,8 @@ private:
+     uint64_t m_eventSequence = 0;
+     uint64_t m_invocationSequence = 0;
+     uint64_t m_vsyncTick = 0;
++    bool m_palFieldRate = false;
++    bool m_tailTransferPending = false;
+     uint32_t m_vsyncFlagAddress = 0;
+     uint32_t m_vsyncTickAddress = 0;
+     uint32_t m_gsVSyncCallback = 0;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index bb22474..4d3251e 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,3 +1,5 @@
++#include <thread>
++#include "runtime/ps2_host_settings.h"
+ #include "runtime/ee_scheduler.h"
+ 
+ #include "ps2_log.h"
+@@ -32,8 +34,10 @@ namespace
+     constexpr uint32_t WEF_OR = 0x01u;
+     constexpr uint32_t WEF_CLEAR = 0x10u;
+     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
+-    constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
++    constexpr uint64_t kNtscVBlankMicroseconds = 16667u;
++    constexpr uint64_t kPalVBlankMicroseconds = 20000u;
+     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
++    constexpr int kMaxLateVBlanks = 3;
+     constexpr uint64_t kAlarmTickMicroseconds = 64u;
+     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
+ 
+@@ -51,7 +55,27 @@ namespace
+         return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
+     }
+ 
+-    constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
++    constexpr std::chrono::microseconds vblankPeriod(bool pal)
++    {
++        return std::chrono::microseconds(pal ? kPalVBlankMicroseconds : kNtscVBlankMicroseconds);
++    }
++
++    // Host time of an emulated cycle, measured from the next vblank, which keeps the pace of the whole console.
++    // Measuring from the present instead would add every late wake-up to the emulated time for good: a game that
++    // sleeps on a timer many times per frame ran at 46 of 50 vblanks with the processor idle.
++    template <typename Deadlines>
++    std::chrono::steady_clock::time_point hostTimeOfCycle(const Deadlines &deadlines, uint64_t cycle, uint64_t currentCycle)
++    {
++        for (const auto &item : deadlines)
++        {
++            if (item.event.type != EeEventType::VBlankStart)
++                continue;
++            return cycle >= item.deadlineCycle ? item.hostDeadline + eeCyclesToHostDuration(cycle - item.deadlineCycle)
++                                               : item.hostDeadline - eeCyclesToHostDuration(item.deadlineCycle - cycle);
++        }
++        return std::chrono::steady_clock::now() + eeCyclesToHostDuration(cycle > currentCycle ? cycle - currentCycle : 0u);
++    }
++
+     constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
+     constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
+ 
+@@ -127,6 +151,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     m_eventSequence = 0;
+     m_invocationSequence = 0;
+     m_vsyncTick = 0;
++    m_palFieldRate = false;
+     m_vsyncFlagAddress = 0;
+     m_vsyncTickAddress = 0;
+     m_gsVSyncCallback = 0;
+@@ -148,8 +173,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     main.status = EeThreadStatus::Ready;
+     m_threads.emplace(main.id, std::move(main));
+     m_readyQueues[0].push_back(kMainThreadId);
+-    scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
+-                  std::chrono::steady_clock::now() + kVBlankPeriod,
++    scheduleEvent(m_eeCycle + vblankPeriodCycles(),
++                  std::chrono::steady_clock::now() + vblankPeriod(m_palFieldRate),
+                   EeEvent{EeEventType::VBlankStart, 0, 0});
+     publishSnapshot();
+ }
+@@ -303,6 +328,7 @@ void EeScheduler::run()
+         {
+             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
+             m_guestExecuting.store(true, std::memory_order_release);
++            m_tailTransferPending = false;
+             function(m_rdram, &context, &m_runtime);
+             m_guestExecuting.store(false, std::memory_order_release);
+             m_insideInterrupt = false;
+@@ -426,6 +452,15 @@ void EeScheduler::flushIopCycles() noexcept
+     const uint64_t pending = m_iopPendingEeCycles;
+     m_iopPendingEeCycles = 0u;
+     m_runtime.advanceIopEeCycles(pending);
++    // A synchronous RPC runs the IOP at once while the EE clock stands still. The EE would have waited that
++    // long, so charge it: otherwise every call pushes the sound clock further ahead of vblank and streams
++    // paced by the picture run dry.
++    if (const uint64_t waited = m_runtime.takeIopRpcEeCycles(); waited != 0u)
++    {
++        m_eeCycle += waited;
++        m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(waited);
++        m_checkpointPending.store(true, std::memory_order_release);
++    }
+ }
+ 
+ bool EeScheduler::isExecutingGuest() const noexcept
+@@ -709,6 +744,17 @@ int EeScheduler::wakeupThread(int id, bool interruptSafe)
+     return KE_OK;
+ }
+ 
++int EeScheduler::wakeupThreadFromInterrupt(int id)
++{
++    assertExecutor();
++    if (id != 0 && id == m_currentThreadId)
++    {
++        ++currentThread()->wakeupCount;
++        return KE_OK;
++    }
++    return wakeupThread(id, true);
++}
++
+ int EeScheduler::cancelWakeup(int id)
+ {
+     assertExecutor();
+@@ -828,11 +874,32 @@ int EeScheduler::releaseWait(int id, bool interruptSafe)
+ }
+ 
+ void EeScheduler::transferIfRequested(bool interruptSafe)
++{
++    if (yieldForReschedule(interruptSafe))
++    {
++        throw EeDispatcherTransfer{};
++    }
++}
++
++void EeScheduler::requestTailTransfer(bool interruptSafe)
++{
++    m_tailTransferPending = yieldForReschedule(interruptSafe);
++}
++
++void EeScheduler::throwPendingTailTransfer()
++{
++    if (std::exchange(m_tailTransferPending, false))
++    {
++        throw EeDispatcherTransfer{};
++    }
++}
++
++bool EeScheduler::yieldForReschedule(bool interruptSafe)
+ {
+     assertExecutor();
+     if (interruptSafe || m_insideInterrupt || !m_rescheduleRequested)
+     {
+-        return;
++        return false;
+     }
+     if (m_currentThreadId != 0)
+     {
+@@ -844,7 +911,7 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
+     m_rescheduleRequested = false;
+     m_timeSliceExpired = false;
+     publishSnapshot();
+-    throw EeDispatcherTransfer{};
++    return true;
+ }
+ 
+ int EeScheduler::createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option)
+@@ -1104,8 +1171,13 @@ int EeScheduler::setAlarm(uint16_t ticks,
+     }
+     m_alarms.emplace(id, EeAlarm{id, ticks, handler, argument, gp, sp});
+     const uint64_t tickCount = ticks == 0u ? 1u : static_cast<uint64_t>(ticks);
+-    scheduleEvent(m_eeCycle + tickCount * kAlarmTickCycles,
+-                  std::chrono::steady_clock::now() + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds),
++    const uint64_t alarmCycle = m_eeCycle + tickCount * kAlarmTickCycles;
++    std::chrono::steady_clock::time_point alarmTime;
++    {
++        std::lock_guard lock(m_eventMutex);
++        alarmTime = hostTimeOfCycle(m_deadlines, alarmCycle, m_eeCycle);
++    }
++    scheduleEvent(alarmCycle, alarmTime,
+                   EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
+     return id;
+ }
+@@ -1136,6 +1208,18 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+ }
+ 
+ [[noreturn]] void EeScheduler::invokeCurrent(GuestInvocation invocation)
++{
++    pushCurrentInvocation(std::move(invocation));
++    throw EeDispatcherTransfer{};
++}
++
++void EeScheduler::invokeCurrentTail(GuestInvocation invocation)
++{
++    pushCurrentInvocation(std::move(invocation));
++    m_tailTransferPending = true;
++}
++
++void EeScheduler::pushCurrentInvocation(GuestInvocation invocation)
+ {
+     assertExecutor();
+     GuestThread *owner = currentThread();
+@@ -1147,7 +1231,6 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+     invocation.sequence = ++m_invocationSequence;
+     owner->invocations.push_back(std::move(invocation));
+     publishSnapshot();
+-    throw EeDispatcherTransfer{};
+ }
+ 
+ [[noreturn]] void EeScheduler::invokeCurrentSequence(std::vector<GuestInvocation> invocations)
+@@ -1209,6 +1292,15 @@ uint32_t EeScheduler::invocationStackTop()
+     return top;
+ }
+ 
++// VIF1 only stops at interrupt VIFcodes when somebody will start it again.
++static void updateVif1InterruptHandled(PS2Memory &memory, const std::unordered_map<int, EeIrqHandler> &handlers, uint32_t mask)
++{
++    const bool handled = (mask & (1u << 5u)) != 0u &&
++                         std::any_of(handlers.begin(), handlers.end(), [](const auto &entry)
++                                     { return entry.second.enabled && entry.second.cause == 5u; });
++    memory.setVif1InterruptHandled(handled);
++}
++
+ int EeScheduler::addIrqHandler(bool dmac,
+                                uint32_t cause,
+                                uint32_t handler,
+@@ -1236,6 +1328,7 @@ int EeScheduler::addIrqHandler(bool dmac,
+                                   sp,
+                                   true,
+                                   append ? ++tail : --head});
++    updateVif1InterruptHandled(m_runtime.memory(), m_intcHandlers, m_enabledIntcMask);
+     return id;
+ }
+ 
+@@ -1248,6 +1341,7 @@ int EeScheduler::removeIrqHandler(bool dmac, uint32_t cause, int id)
+     {
+         handlers.erase(it);
+     }
++    updateVif1InterruptHandled(m_runtime.memory(), m_intcHandlers, m_enabledIntcMask);
+     return KE_OK;
+ }
+ 
+@@ -1260,6 +1354,7 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
+     {
+         it->second.enabled = enabled;
+     }
++    updateVif1InterruptHandled(m_runtime.memory(), m_intcHandlers, m_enabledIntcMask);
+     return KE_OK;
+ }
+ 
+@@ -1278,6 +1373,7 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
+             mask &= ~(1u << cause);
+         }
+     }
++    updateVif1InterruptHandled(m_runtime.memory(), m_intcHandlers, m_enabledIntcMask);
+     return KE_OK;
+ }
+ 
+@@ -1338,6 +1434,21 @@ uint64_t EeScheduler::currentVSyncTick() const noexcept
+     return m_vsyncTick;
+ }
+ 
++void EeScheduler::setPalFieldRate(bool pal) noexcept
++{
++    m_palFieldRate = pal;
++}
++
++bool EeScheduler::palFieldRate() const noexcept
++{
++    return m_palFieldRate;
++}
++
++uint64_t EeScheduler::vblankPeriodCycles() const noexcept
++{
++    return microsecondsToEeCycles(m_palFieldRate ? kPalVBlankMicroseconds : kNtscVBlankMicroseconds);
++}
++
+ uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp)
+ {
+     assertExecutor();
+@@ -1878,17 +1989,19 @@ void EeScheduler::processDueDeadlines()
+         {
+             if (scheduled.event.type == EeEventType::VBlankStart)
+             {
+-                // A vblank that fired more than a period late (the GS or EE fell behind real
+-                // time) is re-anchored to now. Chaining from the missed deadline would leave a
+-                // backlog of past deadlines that fire back-to-back once the load drops, running
+-                // the game faster than real time until the debt is repaid.
++                while (ps2x::guestPaused() && !m_stopRequested.load(std::memory_order_acquire))
++                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
++                // Vblanks chain from the time they were due, so a slow frame is made up by the next ones and the
++                // sound, which is produced in emulated time, keeps flowing. The debt is bounded: after a longer
++                // stall the game would otherwise run faster than real time until it was repaid.
+                 const auto now = std::chrono::steady_clock::now();
+-                const auto hostBase = (now - scheduled.hostDeadline > kVBlankPeriod) ? now : scheduled.hostDeadline;
++                const auto period = vblankPeriod(m_palFieldRate);
++                const auto hostBase = std::max(scheduled.hostDeadline, now - kMaxLateVBlanks * period);
+                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
+                               hostBase + kVBlankDuration,
+                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
+-                scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
+-                              hostBase + kVBlankPeriod,
++                scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(),
++                              hostBase + period,
+                               EeEvent{EeEventType::VBlankStart, 0, 0});
+             }
+             processEvent(scheduled.event);
+@@ -2065,8 +2178,8 @@ void EeScheduler::waitForEvent()
+     }
+     if (hasTimerDeadline)
+     {
+-        const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
+-        if (timerHostDeadline < hostDeadline)
++        const auto timerHostDeadline = hostTimeOfCycle(m_deadlines, m_eeCycle + timerCycles, m_eeCycle);
++        if (m_deadlines.empty() || m_eeCycle + timerCycles < deadlineCycle)
+         {
+             deadlineCycle = m_eeCycle + timerCycles;
+             hostDeadline = timerHostDeadline;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+index 21b7659..5e5f1d3 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -335,7 +335,7 @@ namespace ps2_stubs
+ 
+     void sceSifExecRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        setReturnS32(ctx, 0);
++        ps2_syscalls::SifExecRequest(rdram, ctx, runtime);
+     }
+ 
+     void sceSifExitCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+@@ -377,7 +377,7 @@ namespace ps2_stubs
+ 
+     void sceSifGetNextRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+-        setReturnS32(ctx, 0);
++        ps2_syscalls::SifGetNextRequest(rdram, ctx, runtime);
+     }
+ 
+     void sceSifGetOtherData(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+index 07fcd29..cfcbf77 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
+@@ -1,11 +1,27 @@
+ #include "Common.h"
+ #include "RPC.h"
++
++#include <algorithm>
++#include <deque>
++
+ #include "../../ps2_iop_transport.h"
+ 
+ namespace ps2_syscalls
+ {
+     namespace
+     {
++        struct EeRpcRequest
++        {
++            uint32_t server = 0; // t_SifRpcServerData*
++            uint32_t queue = 0;  // t_SifRpcDataQueue*
++            uint32_t function = 0;
++            std::vector<uint8_t> data;
++            EeRpcReply reply;
++        };
++        // Both guarded by g_rpc_mutex. Fetched: taken by sceSifGetNextRequest, not executed yet, by server.
++        std::deque<EeRpcRequest> g_eeRpcRequests;
++        std::unordered_map<uint32_t, EeRpcRequest> g_eeRpcFetched;
++
+         SifRpcDebugEvent makeRpcDebugEvent(const char *op, R5900Context *ctx, PS2Runtime *runtime)
+         {
+             SifRpcDebugEvent event{};
+@@ -232,6 +248,8 @@ namespace ps2_syscalls
+         {
+             g_rpc_servers.clear();
+             g_rpc_clients.clear();
++            g_eeRpcRequests.clear();
++            g_eeRpcFetched.clear();
+             g_rpc_next_id = 1;
+             g_rpc_packet_index = 0;
+             g_rpc_server_index = 0;
+@@ -678,7 +696,7 @@ namespace ps2_syscalls
+             {
+                 completeClient(base, true);
+             };
+-            runtime->eeScheduler().invokeCurrent(std::move(callback));
++            runtime->eeScheduler().invokeCurrentTail(std::move(callback));
+         };
+ 
+         if (serverDispatched)
+@@ -697,7 +715,8 @@ namespace ps2_syscalls
+             {
+                 finishCall(&completed, parent);
+             };
+-            runtime->eeScheduler().invokeCurrent(std::move(invocation));
++            runtime->eeScheduler().invokeCurrentTail(std::move(invocation));
++            return;
+         }
+         finishCall(nullptr, *ctx);
+     }
+@@ -827,6 +846,117 @@ namespace ps2_syscalls
+         setReturnS32(ctx, it->second.busy ? 1 : 0);
+     }
+ 
++    bool hasEeRpcServer(uint32_t sid)
++    {
++        std::lock_guard<std::mutex> lock(g_rpc_mutex);
++        return g_rpc_servers.contains(sid);
++    }
++
++    bool queueEeRpcRequest(uint8_t *rdram, PS2Runtime *runtime, uint32_t sid, uint32_t function,
++                           const void *data, size_t size, EeRpcReply reply)
++    {
++        int threadId = 0;
++        {
++            std::lock_guard<std::mutex> lock(g_rpc_mutex);
++            const auto server = g_rpc_servers.find(sid);
++            if (server == g_rpc_servers.end())
++                return false;
++            const auto *sd = reinterpret_cast<const t_SifRpcServerData *>(getMemPtr(rdram, server->second.sd_ptr));
++            const auto *queue = sd && sd->base ? reinterpret_cast<const t_SifRpcDataQueue *>(getMemPtr(rdram, sd->base)) : nullptr;
++            if (!queue)
++                return false;
++            threadId = queue->thread_id;
++            EeRpcRequest request;
++            request.server = server->second.sd_ptr;
++            request.queue = sd->base;
++            request.function = function;
++            const auto *bytes = static_cast<const uint8_t *>(data);
++            request.data.assign(bytes, bytes + size);
++            request.reply = std::move(reply);
++            g_eeRpcRequests.push_back(std::move(request));
++        }
++        (void)runtime->eeScheduler().wakeupThreadFromInterrupt(threadId);
++        return true;
++    }
++
++    void SifGetNextRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        (void)runtime;
++        const uint32_t queue = getRegU32(ctx, 4);
++        std::lock_guard<std::mutex> lock(g_rpc_mutex);
++        const auto found = std::find_if(g_eeRpcRequests.begin(), g_eeRpcRequests.end(),
++                                        [queue](const EeRpcRequest &request)
++                                        { return request.queue == queue && !g_eeRpcFetched.contains(request.server); });
++        if (found == g_eeRpcRequests.end())
++        {
++            setReturnU32(ctx, 0u);
++            return;
++        }
++        EeRpcRequest request = std::move(*found);
++        g_eeRpcRequests.erase(found);
++        const uint32_t server = request.server;
++        if (auto *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, server)))
++        {
++            sd->rpc_number = static_cast<int>(request.function);
++            sd->size = static_cast<int>(request.data.size());
++        }
++        g_eeRpcFetched[server] = std::move(request);
++        setReturnU32(ctx, server);
++    }
++
++    void SifExecRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t server = getRegU32(ctx, 4);
++        EeRpcRequest request;
++        {
++            std::lock_guard<std::mutex> lock(g_rpc_mutex);
++            const auto fetched = g_eeRpcFetched.find(server);
++            if (fetched == g_eeRpcFetched.end())
++            {
++                setReturnS32(ctx, 0);
++                return;
++            }
++            request = std::move(fetched->second);
++            g_eeRpcFetched.erase(fetched);
++        }
++        setReturnS32(ctx, 0);
++
++        const auto *sd = reinterpret_cast<const t_SifRpcServerData *>(getMemPtr(rdram, server));
++        const uint32_t size = static_cast<uint32_t>(request.data.size());
++        uint8_t *const first = sd && size ? getMemPtr(rdram, sd->buf) : nullptr;
++        uint8_t *const last = first ? getMemPtr(rdram, sd->buf + size - 1u) : nullptr;
++        if (!sd || !runtime->hasFunction(sd->func) || (size && (!last || last - first != static_cast<ptrdiff_t>(size) - 1)))
++        {
++            std::cerr << "[SifExecRequest] cannot run server 0x" << std::hex << server << std::dec << std::endl;
++            request.reply(nullptr, 0u);
++            return;
++        }
++        if (size)
++        {
++            ps2TraceGuestRangeWrite(rdram, sd->buf, size, "IOP-to-EE RPC", nullptr);
++            std::memcpy(first, request.data.data(), size);
++        }
++
++        GuestInvocation invocation{};
++        invocation.kind = GuestInvocationKind::RpcCallback;
++        invocation.context = *ctx;
++        invocation.context.pc = sd->func;
++        SET_GPR_U32(&invocation.context, 4, request.function);
++        SET_GPR_U32(&invocation.context, 5, sd->buf);
++        SET_GPR_U32(&invocation.context, 6, size);
++        SET_GPR_U32(&invocation.context, 31, 0u);
++        invocation.onComplete = [rdram, reply = std::move(request.reply)](const R5900Context &completed, R5900Context &)
++        {
++            const uint32_t result = getRegU32(&completed, 2);
++            const uint32_t offset = result & 0x1FFFFFFFu;
++            if (result == 0u || offset >= PS2_RAM_SIZE)
++                reply(nullptr, 0u);
++            else
++                reply(getMemPtr(rdram, result), PS2_RAM_SIZE - offset);
++        };
++        runtime->eeScheduler().invokeCurrent(std::move(invocation));
++    }
++
+     void SifSetRpcQueue(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         uint32_t qdPtr = getRegU32(ctx, 4);
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h
+index 5e9a446..2bc22cb 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.h
+@@ -2,6 +2,9 @@
+ 
+ #include "ps2_syscalls.h"
+ 
++#include <cstddef>
++#include <functional>
++
+ namespace ps2_syscalls
+ {
+     void SifStopModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+@@ -17,4 +20,13 @@ namespace ps2_syscalls
+     void sceSifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void sceRpcGetPacket(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++
++    // Calls from IOP modules to servers the game registered. They wait on the queue of the server
++    // until the EE thread that owns it fetches and executes them (sceSifRpcLoop).
++    using EeRpcReply = std::function<void(const void *reply, size_t size)>;
++    bool hasEeRpcServer(uint32_t sid);
++    bool queueEeRpcRequest(uint8_t *rdram, PS2Runtime *runtime, uint32_t sid, uint32_t function,
++                           const void *data, size_t size, EeRpcReply reply);
++    void SifGetNextRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void SifExecRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+ }
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+index 401e53e..3d3f4bf 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp
+@@ -6,7 +6,7 @@ namespace ps2_syscalls
+     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         int interlaced = getRegU32(ctx, 4); // $a0 - 0=non-interlaced, 1=interlaced
+-        int videoMode = getRegU32(ctx, 5);  // $a1 - 0=NTSC, 1=PAL, 2=VESA, 3=HiVision
++        int videoMode = getRegU32(ctx, 5);  // $a1 - 2=NTSC, 3=PAL, others VESA/DTV
+         int frameMode = getRegU32(ctx, 6);  // $a2 - 0=field, 1=frame
+ 
+         if (runtime)
+@@ -17,6 +17,7 @@ namespace ps2_syscalls
+                 ((static_cast<uint64_t>(frameMode) & 0x1ull) << 1);
+ 
+             gs.smode2 = smode2;
++            runtime->eeScheduler().setPalFieldRate(videoMode == 3);
+ 
+             // Keep CRT1 enabled after the BIOS syscall selects a display mode.
+             if ((gs.pmode & 0x3ull) == 0ull)
+@@ -491,22 +492,8 @@ namespace ps2_syscalls
+                                        : 0u;
+         if (stack == 0xFFFFFFFFu)
+         {
+-            if (stackSizeSigned > 0)
+-            {
+-                const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
+-                if (requestedSize < PS2_RAM_SIZE)
+-                {
+-                    sp = PS2_RAM_SIZE - requestedSize;
+-                }
+-                else
+-                {
+-                    sp = PS2_RAM_SIZE;
+-                }
+-            }
+-            else
+-            {
+-                sp = PS2_RAM_SIZE;
+-            }
++            // -1: the stack is the last stackSize bytes of RAM, and grows down from their end.
++            sp = PS2_RAM_SIZE;
+         }
+         else if (stack != 0u)
+         {
+@@ -523,7 +510,7 @@ namespace ps2_syscalls
+         sp &= ~0xFu;
+         if (stack == 0xFFFFFFFFu)
+         {
+-            initialStack = sp;
++            initialStack = stackSize < PS2_RAM_SIZE ? PS2_RAM_SIZE - stackSize : PS2_RAM_SIZE;
+         }
+         else if (stack != 0u)
+         {
+@@ -533,9 +520,8 @@ namespace ps2_syscalls
+         scheduler.setupCurrentThread(initialStack, stackSize, getRegU32(ctx, 28));
+         if (stack != 0u && stackSize != 0u && stackSize < PS2_RAM_SIZE)
+         {
+-            // crt0 often places the main stack in the top of RAM, where callback stacks are carved from.
+             const uint32_t stackBase = stack == 0xFFFFFFFFu ? PS2_RAM_SIZE - stackSize : stack;
+-            runtime->excludeAsyncCallbackStackRange(stackBase, stackBase + stackSize);
++            runtime->setMainStackRange(stackBase, stackBase + stackSize);
+         }
+         setReturnU32(ctx, sp);
+     }
+@@ -549,7 +535,7 @@ namespace ps2_syscalls
+         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
+ 
+         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
+-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
++        const uint32_t kDefaultGuestHeapEnd = runtime ? runtime->guestHeapCeiling() : 0x01F00000u;
+         uint32_t heapLimit = kDefaultGuestHeapEnd;
+ 
+         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
+diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+index cf82473..8d90dfb 100644
+--- a/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Syscalls/Thread.cpp
+@@ -123,9 +123,15 @@ namespace ps2_syscalls
+                                   bool interruptSafe)
+         {
+             EeScheduler &ee = scheduler(rdram, ctx, runtime);
++            // Threads that poll by yielding to each other would otherwise barely advance the EE clock, and
++            // vblank with it: a switch costs the host far more than the few instructions between yields.
++            // The figure is an estimate of the syscall plus the context switch, not a measurement.
++            constexpr uint32_t kRotateCycles = 1500u;
++            if (!interruptSafe)
++                ee.accountCycles(kRotateCycles);
+             const int result = ee.rotateReadyQueue(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
+             setReturnS32(ctx, result);
+-            ee.transferIfRequested(interruptSafe);
++            ee.requestTailTransfer(interruptSafe);
+         }
+ 
+         void wakeupThreadImpl(uint8_t *rdram,
+@@ -183,8 +189,12 @@ namespace ps2_syscalls
+         setReturnS32(ctx, KE_OK);
+     }
+ 
+-    void InitThread(uint8_t *, R5900Context *ctx, PS2Runtime *)
++    void InitThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
++        // libkernel ends with ChangeThreadPriority(GetThreadId(), 1). Left at 0, the main thread never gives
++        // way to the priority 1 threads it yields to with RotateThreadReadyQueue(1).
++        int oldPriority = 0;
++        (void)scheduler(rdram, ctx, runtime).changePriority(0, 1, false, oldPriority);
+         setReturnS32(ctx, EeScheduler::kMainThreadId);
+     }
+ 
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.cpp b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+index 113b1b2..3314c27 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.cpp
++++ b/ps2xRuntime/src/lib/ps2_iop_host.cpp
+@@ -1,4 +1,5 @@
+ #include "ps2_iop_host.h"
++#include "Kernel/Stubs/CD.h"
+ 
+ #include "ps2_runtime.h"
+ #include "ps2_stubs.h"
+@@ -6,6 +7,7 @@
+ #include "runtime/ps2_memory.h"
+ #include "Kernel/Stubs/MemoryCard.h"
+ #include "Kernel/Syscalls/Common.h"
++#include "Kernel/Syscalls/RPC.h"
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -410,6 +412,11 @@ void PS2IopHostAdapter::closeHostFile(uint64_t handle)
+     }
+ }
+ 
++bool PS2IopHostAdapter::readEeDiscSectors(uint32_t lsn, uint32_t sectors, void *destination)
++{
++    return ps2_stubs::readFoundCdFile(lsn, sectors, destination);
++}
++
+ int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &request)
+ {
+     using Handler = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
+@@ -522,6 +529,17 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
+                                          packetSize);
+ }
+ 
++bool PS2IopHostAdapter::hasEeRpcServer(uint32_t sid) const
++{
++    return ps2_syscalls::hasEeRpcServer(sid);
++}
++
++bool PS2IopHostAdapter::callEeRpc(uint32_t sid, uint32_t function, const void *data, size_t size, EeRpcReply reply)
++{
++    uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
++    return ps2_syscalls::queueEeRpcRequest(rdram, &m_runtime, sid, function, data, size, std::move(reply));
++}
++
+ void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
+ {
+     const char *prefix = "[ps2xIOP]";
+diff --git a/ps2xRuntime/src/lib/ps2_iop_host.h b/ps2xRuntime/src/lib/ps2_iop_host.h
+index ebe81e7..8c91d37 100644
+--- a/ps2xRuntime/src/lib/ps2_iop_host.h
++++ b/ps2xRuntime/src/lib/ps2_iop_host.h
+@@ -73,6 +73,7 @@ public:
+                       size_t size,
+                       size_t &bytesRead) override;
+     void closeHostFile(uint64_t handle) override;
++    bool readEeDiscSectors(uint32_t lsn, uint32_t sectors, void *destination) override;
+ 
+     int32_t memoryCard(const ps2x::iop::MemoryCardRequest &request) override;
+ 
+@@ -85,6 +86,8 @@ public:
+                              uint32_t a3,
+                              uint32_t *resultAddress) override;
+     bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize) override;
++    bool hasEeRpcServer(uint32_t sid) const override;
++    bool callEeRpc(uint32_t sid, uint32_t function, const void *data, size_t size, EeRpcReply reply) override;
+ 
+     void log(ps2x::iop::LogLevel level, std::string_view message) override;
+ 
+diff --git a/ps2xTest/src/ps2_runtime_kernel_tests.cpp b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+index b415059..22e58a6 100644
+--- a/ps2xTest/src/ps2_runtime_kernel_tests.cpp
++++ b/ps2xTest/src/ps2_runtime_kernel_tests.cpp
+@@ -802,6 +802,60 @@ void register_ps2_runtime_kernel_tests()
+                      "callback stacks must be carved below the main thread stack");
+         });
+ 
++        tc.Run("The game heap reaches the main stack at the top of RAM", [](TestCase &t)
++        {
++            TestEnv env;
++            EeScheduler &ee = env.runtime.eeScheduler();
++            ee.reset(env.rdram.data(), env.ctx);
++            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
++
++            // MotoGP 3's crt0: SetupThread(gp, -1, 0x10000, ...) and SetupHeap(0x504000, -1).
++            setRegU32(env.ctx, 4, 0x004A9570u);
++            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
++            setRegU32(env.ctx, 6, 0x10000u);
++            ps2_syscalls::SetupThread(env.rdram.data(), &env.ctx, &env.runtime);
++            setRegU32(env.ctx, 4, 0x00504000u);
++            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
++            t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime), "SetupHeap should dispatch");
++            t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime), "EndOfHeap should dispatch");
++            t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)), 0x01FF0000u,
++                     "the heap should end where the main thread stack begins");
++
++            // The runtime's own stacks must not use memory the game was given.
++            const uint32_t callbackTop = env.runtime.reserveAsyncCallbackStack(0x4000u, 16u);
++            t.IsTrue(callbackTop != 0u && callbackTop < 0x00100000u,
++                     "callback stacks should come from the kernel area");
++            t.Equals(env.runtime.guestMalloc(0x01FF0000u - 0x00504000u, 16u), 0x00504000u,
++                     "all of that memory should be available to the game");
++        });
++
++        tc.Run("Callback stacks fall back to the game heap when their area is full", [](TestCase &t)
++        {
++            PS2Runtime runtime;
++            runtime.configureGuestHeap(0x00800000u, 0x00900000u);
++            uint32_t previous = 0u;
++            for (int i = 0; i < 40; ++i)
++            {
++                const uint32_t top = runtime.reserveAsyncCallbackStack(0x4000u, 16u);
++                t.IsTrue(top != 0u && top != previous, "every request should get its own stack");
++                previous = top;
++            }
++            t.IsTrue(previous >= 0x00800000u, "the last ones should come from the heap");
++        });
++
++        tc.Run("InitThread lowers the main thread to priority 1", [](TestCase &t)
++        {
++            TestEnv env;
++            EeScheduler &ee = env.runtime.eeScheduler();
++            ee.reset(env.rdram.data(), env.ctx);
++            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
++            ps2_syscalls::InitThread(env.rdram.data(), &env.ctx, &env.runtime);
++
++            int oldPriority = -1;
++            (void)ee.changePriority(0, 2, false, oldPriority);
++            t.Equals(oldPriority, 1, "threads of priority 1 must be able to share the CPU with main");
++        });
++
+         tc.Run("ChangeThreadPriority returns the previous priority", [](TestCase &t)
+         {
+             TestEnv env;
+@@ -1260,8 +1314,9 @@ void register_ps2_runtime_kernel_tests()
+             setRegU32(env.ctx, 6, kMainStackSize);
+             t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime),
+                      "SetupThread syscall should dispatch");
+-            t.Equals(::getRegU32(&env.ctx, 2), kExpectedStack,
+-                     "automatic main stack should start below the reserved top-of-RDRAM area");
++            // The stack grows down from the end of its block, [kExpectedStack, PS2_RAM_SIZE).
++            t.Equals(::getRegU32(&env.ctx, 2), PS2_RAM_SIZE,
++                     "automatic main stack pointer should start at the end of its block");
+ 
+             // ReferThreadStatus can be called after many nested frames have moved $sp.
+             // It must report the initial stack recorded by SetupThread, not this live snapshot.

@@ -1,0 +1,185 @@
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 1d95b1f..5631aef 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -83,6 +83,29 @@ else()
+     )
+     FetchContent_MakeAvailable(raylib)
+ 
++    # Controllers only: raylib keeps the window, the sound and the keyboard.
++    option(PS2X_SDL_GAMEPADS "Read the controllers with SDL3" ON)
++    if(PS2X_SDL_GAMEPADS AND NOT PS2X_IS_ANDROID)
++        foreach(PS2X_SDL_UNUSED SHARED VIDEO GPU RENDER CAMERA HAPTIC SENSOR POWER DIALOG TRAY TEST_LIBRARY TESTS EXAMPLES INSTALL)
++            set(SDL_${PS2X_SDL_UNUSED} OFF CACHE BOOL "" FORCE)
++        endforeach()
++        set(SDL_STATIC ON CACHE BOOL "" FORCE)
++        # Not used, but without it SDL drops DirectInput, which reads most Bluetooth controllers.
++        set(SDL_AUDIO ON CACHE BOOL "" FORCE)
++        FetchContent_Declare(
++            sdl3
++            GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
++            GIT_TAG "release-3.4.22"
++            GIT_SHALLOW TRUE
++        )
++        FetchContent_MakeAvailable(sdl3)
++        # raylib and user32 share some function names (CloseWindow, ShowCursor) and raylib must be searched first.
++        # CMake already names user32 at the end of every Windows link, so SDL need not bring it forward.
++        get_target_property(PS2X_SDL_LIBRARIES SDL3-static INTERFACE_LINK_LIBRARIES)
++        string(REGEX REPLACE "(^|;)([^;]*[^;a-z0-9])?user32[^;]*" "" PS2X_SDL_LIBRARIES "${PS2X_SDL_LIBRARIES}")
++        set_target_properties(SDL3-static PROPERTIES INTERFACE_LINK_LIBRARIES "${PS2X_SDL_LIBRARIES}")
++    endif()
++
+     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
+         FetchContent_Declare(
+             imgui
+@@ -250,9 +273,23 @@ endif()
+ 
+ option(PS2X_ENABLE_FFMPEG "Enable FFmpeg-backed MPEG video decoding" ${PS2X_ENABLE_FFMPEG_DEFAULT})
+ 
++set(PS2X_FFMPEG_ROOT "" CACHE PATH "Local FFmpeg shared build (bin, include, lib) to use instead of downloading one")
++
+ if(NOT PS2X_ENABLE_FFMPEG)
+     message(STATUS "FFmpeg disabled; MPEG video decode falls back to stub frames")
+     add_library(ffmpeg INTERFACE)
++elseif(WIN32 AND PS2X_FFMPEG_ROOT)
++    message(STATUS "Using FFmpeg from ${PS2X_FFMPEG_ROOT}")
++    add_library(ffmpeg INTERFACE)
++    target_include_directories(ffmpeg INTERFACE "${PS2X_FFMPEG_ROOT}/include")
++    foreach(ffmpeg_library avcodec avformat avutil swresample swscale)
++        target_link_libraries(ffmpeg INTERFACE "${PS2X_FFMPEG_ROOT}/lib/${ffmpeg_library}.lib")
++    endforeach()
++    set(PS2X_FFMPEG_BIN_DIR "${PS2X_FFMPEG_ROOT}/bin" CACHE INTERNAL "Directory containing FFmpeg runtime DLLs")
++    set(PS2X_COPY_FFMPEG_DLLS_SCRIPT
++        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyFfmpegDlls.cmake"
++        CACHE INTERNAL
++        "Script used to stage FFmpeg runtime DLLs beside executables")
+ elseif(WIN32)
+     include(ExternalProject)
+ 
+@@ -377,6 +414,10 @@ endfunction()
+ 
+ add_library(ps2_runtime STATIC
+     src/lib/game_overrides.cpp
++    src/lib/game_override_motogp3.cpp
++    src/lib/ps2_game_menu_row.cpp
++    src/lib/ps2_picture.cpp
++    src/lib/ps2_gamepads.cpp
+     src/lib/gs/ps2_gif_arbiter.cpp
+     src/lib/ps2_audio.cpp
+     src/lib/ps2_audio_vag.cpp
+@@ -384,20 +425,33 @@ add_library(ps2_runtime STATIC
+     src/lib/gs/ps2_gs_memory.cpp
+     src/lib/gs/gs_frontend.cpp
+     src/lib/gs/gs_cpu_backend.cpp
++    src/lib/gs/gs_hd_recorder.cpp
++    src/lib/gs/gs_hd_player.cpp
++    src/lib/gs/gs_hd_textures.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_memory.cpp
+     src/lib/ps2_ipu.cpp
+     src/lib/ps2_pad.cpp
++    src/lib/ps2_host_settings.cpp
++    src/lib/ps2_overlays.cpp
+     src/lib/ps2_rom_device.cpp
+     src/lib/ps2_vfs.cpp
+     src/lib/ps2_runtime.cpp
+     src/lib/ps2_vif1_interpreter.cpp
+     src/lib/vu/ps2_vu1_core.cpp
++    src/lib/vu/ps2_vu1_native.cpp
+     src/lib/vu/ps2_vu1_upper.cpp
+     src/lib/vu/ps2_vu1_lower.cpp
+     src/lib/games_database.cpp
+ )
+ 
++# Extra options for the runtime alone: it holds the hot loops (GS, VU), while the generated game code
++# is large enough that a lower level is preferable there.
++set(PS2X_RUNTIME_COMPILE_OPTIONS "" CACHE STRING "Extra compile options for ps2_runtime")
++if(PS2X_RUNTIME_COMPILE_OPTIONS)
++    target_compile_options(ps2_runtime PRIVATE ${PS2X_RUNTIME_COMPILE_OPTIONS})
++endif()
++
+ if(PS2X_ENABLE_RUNTIME_LOGS)
+     target_compile_definitions(ps2_runtime PUBLIC
+         PS2_RUNTIME_LOGS=1
+@@ -439,8 +493,17 @@ target_sources(ps2_runtime PRIVATE
+     ${KERNEL_SRC_FILES}
+ )
+ 
++set(PS2X_GENERATED_DIR "" CACHE PATH "Directory with recompiled game sources; empty uses src/runner and include")
++if(PS2X_GENERATED_DIR)
++    set(PS2X_RUNNER_SRC_DIR "${PS2X_GENERATED_DIR}")
++    set(PS2X_RUNNER_INCLUDE_DIR "${PS2X_GENERATED_DIR}")
++else()
++    set(PS2X_RUNNER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runner")
++    set(PS2X_RUNNER_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
++endif()
++
+ file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
+-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
++    "${PS2X_RUNNER_SRC_DIR}/*.cpp"
+ )
+ 
+ set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
+@@ -464,7 +527,19 @@ else()
+     )
+ endif()
+ 
++# VU1 microprograms of the game translated to C++ (optional; the interpreter runs anything else).
++set(PS2X_VU1_NATIVE_DIR "" CACHE PATH "Directory with translated VU1 microprograms")
++if(PS2X_VU1_NATIVE_DIR)
++    file(GLOB VU1_NATIVE_SRC_FILES CONFIGURE_DEPENDS "${PS2X_VU1_NATIVE_DIR}/*.cpp")
++    add_library(ps2_vu1_programs OBJECT ${VU1_NATIVE_SRC_FILES})
++    target_include_directories(ps2_vu1_programs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
++    target_compile_options(ps2_vu1_programs PRIVATE -O2 -march=x86-64-v3 -ffp-contract=off -frounding-math)
++    target_sources(ps2EntryRunner PRIVATE $<TARGET_OBJECTS:ps2_vu1_programs>)
++endif()
++
+ if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
++    # In the executable itself: a static library would drop a file nothing else refers to.
++    target_sources(ps2EntryRunner PRIVATE src/lib/game_override_shrek2.cpp src/lib/shrek2_pictures.cpp)
+     set_target_properties(ps2EntryRunner PROPERTIES
+         UNITY_BUILD ON
+         UNITY_BUILD_BATCH_SIZE "${PS2X_RUNNER_UNITY_BUILD_BATCH_SIZE}"
+@@ -478,8 +553,8 @@ if(PS2X_ENABLE_RUNNER_PCH)
+     )
+ 
+     foreach(PS2X_RUNNER_GENERATED_HEADER IN ITEMS
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_functions.h"
+-        "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_recompiled_stubs.h")
++        "${PS2X_RUNNER_INCLUDE_DIR}/ps2_recompiled_functions.h"
++        "${PS2X_RUNNER_INCLUDE_DIR}/ps2_recompiled_stubs.h")
+         if(EXISTS "${PS2X_RUNNER_GENERATED_HEADER}")
+             list(APPEND PS2X_RUNNER_PCH_HEADERS "${PS2X_RUNNER_GENERATED_HEADER}")
+         endif()
+@@ -499,6 +574,8 @@ if(PS2X_DEFAULT_BOOT_ELF_DEFINE)
+     )
+ endif()
+ 
++target_include_directories(ps2EntryRunner BEFORE PRIVATE "${PS2X_RUNNER_INCLUDE_DIR}")
++
+ if(MSVC)
+     target_compile_options(ps2EntryRunner PRIVATE /FS)
+ endif()
+@@ -508,7 +585,13 @@ target_include_directories(ps2_runtime PUBLIC
+     ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
+ )
+ 
+-target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
++target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ps2_iop)
++# Private: only the runtime decodes video, and the generated code need not be rebuilt when this changes.
++target_link_libraries(ps2_runtime PRIVATE ffmpeg)
++if(TARGET SDL3::SDL3-static)
++    target_link_libraries(ps2_runtime PRIVATE SDL3::SDL3-static)
++    target_compile_definitions(ps2_runtime PRIVATE PS2X_SDL_GAMEPADS=1)
++endif()
+ target_link_libraries(ps2EntryRunner
+     PRIVATE
+     ps2_runtime
+@@ -517,6 +600,7 @@ target_link_libraries(ps2EntryRunner
+ if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+     target_sources(ps2EntryRunner PRIVATE
+         src/lib/ps2_debug_panel.cpp
++        src/lib/ps2_settings_menu.cpp
+     )
+     target_link_libraries(ps2EntryRunner PRIVATE rlImGui imgui)
+     target_compile_definitions(ps2EntryRunner PRIVATE PS2X_ENABLE_DEBUG_UI=1)
