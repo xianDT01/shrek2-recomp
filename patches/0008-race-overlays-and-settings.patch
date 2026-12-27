@@ -2972,14 +2972,15 @@ index f5fbe70..6753841 100644
              setRegU32(ctx, 4, 0u);
 diff --git a/ps2xTest/src/ps2_host_features_tests.cpp b/ps2xTest/src/ps2_host_features_tests.cpp
 new file mode 100644
-index 0000000..8af4f2e
+index 0000000..aa1e7c5
 --- /dev/null
 +++ b/ps2xTest/src/ps2_host_features_tests.cpp
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,601 @@
 +#include "MiniTest.h"
 +#include "runtime/gs/gs_cpu_backend.h"
 +#include "runtime/gs/gs_hd_renderer.h"
 +#include "runtime/gs/gs_hd_textures.h"
++#include "runtime/gs/ps2_gs_memory.h"
 +#include "runtime/ps2_host_settings.h"
 +#include "runtime/ps2_overlays.h"
 +
@@ -3389,6 +3390,83 @@ index 0000000..8af4f2e
 +                hdQueue().recycle(std::move(packet));
 +        });
 +
++        tc.Run("when the CPU takes over, the card gives back what only it had", [](TestCase &t)
++        {
++            // The pause of Shrek 2: a photo of the level is taken once and then shown for as long as it lasts.
++            GSMem::InitLookupTables();
++            std::vector<uint8_t> vram(4u << 20u, 0u);
++            HdRecorder recorder([] {}, [](const GSDrawState &, uint32_t *) {}, [&] { return vram.data(); });
++            recorder.configure({1u, 0u, false, false});
++            GSPrimitiveBatch box{};
++            box.vertexCount = 2u;
++            box.state.prim.type = GS_PRIM_SPRITE;
++            box.state.context.frame = {0u, 8u, GS_PSM_CT32, 0u};
++            box.state.context.scissor = {0u, 511u, 0u, 447u};
++            box.state.context.zbuf.zmask = true;
++            box.state.context.test = 1ull << 16u | 1ull << 17u; // depth always passes
++            box.vertices[1].x = 512.0f;
++            box.vertices[1].y = 448.0f;
++            GSPrimitiveBatch photo = box;
++            photo.state.context.frame = {200u, 8u, GS_PSM_CT16, 0u};
++            const GSFrameReg source{0u, 8u, GS_PSM_CT32, 0u};
++            std::vector<HdPacket::Command> asked;
++            uint32_t photoId = 0u;
++            const auto finish = [&]
++            {
++                recorder.endPicture(true, 128u, 8u);
++                asked.clear();
++                while (auto packet = hdQueue().pop())
++                {
++                    for (const HdPacket::Target &made : packet->targets)
++                        photoId = made.sixteen ? made.id : photoId;
++                    for (const HdPacket::Command &command : packet->commands)
++                        if (command.kind == HdPacket::Command::Kind::GiveBack)
++                            asked.push_back(command);
++                    hdQueue().recycle(std::move(packet));
++                }
++            };
++            const auto begin = [&]
++            {
++                recorder.fullPicture(source, 128u, 512u, 448u, {128u, 128u, 128u}, vram.data());
++                (void)recorder.draw(box, vram.data(), 1u);
++            };
++            for (int i = 0; i < 60; ++i)
++            {
++                begin();
++                finish();
++            }
++            t.IsTrue(recorder.alone(), "only the card draws");
++            begin();
++            (void)recorder.draw(photo, vram.data(), 1u);
++            finish();
++            t.IsTrue(recorder.alone() && asked.empty(), "the photo is on the card alone");
++            begin();
++            recorder.reads(0u, 8u, GS_PSM_CT32, 64u, 0u, 64u, 32u);
++            finish();
++            t.IsTrue(!recorder.alone(), "the CPU takes over");
++            const auto wanted = std::find_if(asked.begin(), asked.end(), [&](const HdPacket::Command &command) { return command.target == photoId; });
++            t.IsTrue(wanted != asked.end(), "and asks for the photo");
++            if (wanted == asked.end())
++                return;
++            const std::vector<HdPacket::Command> all = asked;
++            recorder.wrote(200u * 32u, 8u, GS_PSM_CT16, 0u, 0u, 16u, 8u); // the game writes in a corner of it meanwhile
++            for (const HdPacket::Command &command : all)
++                hdQueue().giveBack({command.target, command.first, command.width, command.height, std::vector<uint32_t>(static_cast<size_t>(command.width) * command.height, 0x80F81008u)});
++            begin();
++            finish();
++            const auto pixel = [&](uint32_t x, uint32_t y)
++            {
++                uint16_t value = 0u;
++                std::memcpy(&value, vram.data() + GSMem::TargetPixelOffset(GS_PSM_CT16)(200u * 32u, 8u, x, y), 2u);
++                return static_cast<uint32_t>(value);
++            };
++            t.Equals(pixel(100u, 100u), 0xFC41u, "it is in memory");
++            t.Equals(pixel(511u, 447u), 0xFC41u, "all of it");
++            t.Equals(pixel(3u, 3u), 0u, "but what was written later stays");
++            recorder.configure({});
++            while (auto packet = hdQueue().pop())
++                hdQueue().recycle(std::move(packet));
++        });
 +        tc.Run("a page painted again in strips does not need what was there", [](TestCase &t)
 +        {
 +            std::vector<uint8_t> vram(4u << 20u, 0u);

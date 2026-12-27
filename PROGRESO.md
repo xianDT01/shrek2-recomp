@@ -23,7 +23,7 @@
 - `SHREK2.ELF` trae todos los símbolos; `scripts\asm.ps1` los usa.
 - **Memoria:** la reserva del runtime y la del juego se solapaban si el inicio no era múltiplo de 16. El síntoma era una pantalla negra al arrancar.
 - **Tarjeta de memoria:** para saber si hay partida, el juego llama a `sceMcGetDir` con un máximo de −1, que pide solo la cuenta. La base devolvía 0.
-- **Pausa:** el fondo es una copia de la pantalla que el juego hace dentro de la memoria de vídeo. Si la tarjeta dibuja sola y hay que volver al procesador, esa copia se pierde y sale ruido. Se evita así:
+- **Pausa:** el fondo es una copia de la pantalla que el juego hace dentro de la memoria de vídeo. Si la tarjeta dibuja sola y hay que volver al procesador, a la memoria le falta esa copia. Antes salía ruido de colores detrás del libro (al entrar en «Elige jugadores» o al cambiar «Detalle 3D», y ya no se iba hasta salir de la pausa). Ahora la tarjeta devuelve lo que solo tenía ella (`askBack` y `bringBack` en `gs_hd_recorder.cpp`). Tras cambiar «Detalle 3D» en pausa, la foto del fondo queda a la resolución original hasta que se vuelve a pausar. Además, para que el cambio ocurra menos:
   - Pintar una página entera por franjas cuenta como borrarla, aunque lleve transparencia, si el papel es opaco y está en primer plano.
   - Una textura puede compartir memoria con una página que todavía se está pintando, hasta que acaba la imagen.
 - **16:9:** el ancho de la cámara está en `0x379948` (1,0 normal; 0,75 ancho). El marcador tiene el suyo en `0x360AB4`, y su letra en `+0x10` de la fuente a la que apunta `0x367A18`.
@@ -34,7 +34,7 @@
 - **Fotos de los ajustes:** se leen de `MENU.PAK`, de la copia del jugador. En el repositorio no hay ninguna imagen.
 
 ## Pruebas
-- `ps2x_tests`: 589 de 589. IOP: 5 de 5 programas.
+- `ps2x_tests`: 590 de 590. IOP: 5 de 5 programas.
 - `gs_cache`: 43 de 45. Las dos que fallan (`alias_lanes`, `physical_tag_aliases`) ya fallaban antes de estos cambios.
 
 ## Pendiente

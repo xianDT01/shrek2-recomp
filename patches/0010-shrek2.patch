@@ -202,10 +202,10 @@ index e0c4f5b..9b47674 100644
      uint64_t GetCurrentVSyncTick(PS2Runtime *runtime);
 diff --git a/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h b/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h
 new file mode 100644
-index 0000000..db18028
+index 0000000..581b6d1
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,334 @@
 +#pragma once
 +
 +#include "runtime/gs/gs_types.h"
@@ -294,6 +294,7 @@ index 0000000..db18028
 +                LoadColor, // target, width x height pixels at `first` of loads
 +                LoadDepth, // the same as floats
 +                KeepShown, // target is the finished picture; first: how bright to show it, 128 in each byte is as it is
++                GiveBack,  // the CPU needs target, width x height pixels of the original resolution; first: for which request
 +            };
 +            Kind kind = Kind::Draw;
 +            uint8_t lines = 0;
@@ -316,6 +317,13 @@ index 0000000..db18028
 +        bool showsKept = false;
 +    };
 +
++    // What the card had of a target when the CPU took over.
++    struct HdReturned
++    {
++        uint32_t target = 0, request = 0, width = 0, height = 0;
++        std::vector<uint32_t> pixels;
++    };
++
 +    // Packets on their way from the GS thread to the window.
 +    class HdQueue
 +    {
@@ -326,12 +334,16 @@ index 0000000..db18028
 +        size_t waiting();
 +        std::unique_ptr<HdPacket> reuse();
 +        void recycle(std::unique_ptr<HdPacket> packet);
++        // And the way back.
++        void giveBack(HdReturned returned);
++        bool takeBack(HdReturned &returned);
 +
 +    private:
 +        static constexpr size_t kMost = 32; // when the card takes over, the window waits while the CPU ends what it had pending
 +        std::mutex m_mutex;
 +        std::vector<std::unique_ptr<HdPacket>> m_waiting;
 +        std::vector<std::unique_ptr<HdPacket>> m_spare;
++        std::vector<HdReturned> m_returned;
 +    };
 +    HdQueue &hdQueue();
 +
@@ -344,7 +356,10 @@ index 0000000..db18028
 +        // Fills the 256 colours an indexed texture uses right now.
 +        using Palette = std::function<void(const GSDrawState &, uint32_t *)>;
 +
-+        HdRecorder(Settle settle, Palette palette) : m_settle(std::move(settle)), m_palette(std::move(palette)) {}
++        // Settles as well, outside of drawing, and gives the memory to write in. Without it nothing is asked of the card.
++        using Memory = std::function<uint8_t *()>;
++
++        HdRecorder(Settle settle, Palette palette, Memory memory = {}) : m_settle(std::move(settle)), m_palette(std::move(palette)), m_memory(std::move(memory)) {}
 +
 +        bool active() const { return m_options.scale != 0u; }
 +        // Follows the options; called between pictures.
@@ -385,6 +400,7 @@ index 0000000..db18028
 +            uint64_t drawnAt = 0;
 +            uint64_t topDrawnAt = 0; // the high byte of 32-bit pixels
 +            uint64_t sharedAt = 0;   // since when a texture is in the same memory, while this is still being drawn
++            bool returned = false;   // memory has the same since the CPU took over
 +        };
 +        struct Texture
 +        {
@@ -419,9 +435,12 @@ index 0000000..db18028
 +        void forgetOutdated();
 +        bool outdatedPages(uint32_t first, uint32_t count, bool low, bool top) const;
 +        void miss(const char *reason, uint32_t page);
++        void askBack();
++        void bringBack();
 +
 +        Settle m_settle;
 +        Palette m_palette;
++        Memory m_memory;
 +        HdOptions m_options;
 +        bool m_restart = true;
 +        bool m_gaveUp = false; // this picture asks for too much from the CPU's memory
@@ -491,6 +510,12 @@ index 0000000..db18028
 +        uint32_t m_good = 0;   // pictures in a row without that
 +        uint32_t m_needed = 25; // of those before the CPU stops, more after each time that did not last
 +        uint32_t m_hold = 0; // pictures until the memory is whole again
++        // Blocks only the card had when the CPU took over, until they come back or are drawn again. 1: low bytes, 2: the high one.
++        std::array<uint8_t, 16384> m_lost{};
++        uint32_t m_request = 0;
++        uint32_t m_awaiting = 0; // targets still to come
++        uint32_t m_waited = 0;
++        uint64_t m_askedAt = 0;
 +        bool m_finishes = false; // the game says when a picture is complete
 +        bool m_finished = false; // and it did since the last blank
 +    };
@@ -1289,10 +1314,10 @@ index 0000000..14039da
 +PS2_REGISTER_GAME_OVERRIDE("Shrek 2: guest memory for the runtime, graphics settings in Options", "SHREK2.ELF", 0u, 0u, applyShrek2)
 diff --git a/ps2xRuntime/src/lib/gs/gs_hd_player.cpp b/ps2xRuntime/src/lib/gs/gs_hd_player.cpp
 new file mode 100644
-index 0000000..3ed7192
+index 0000000..9fe77a7
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_hd_player.cpp
-@@ -0,0 +1,851 @@
+@@ -0,0 +1,875 @@
 +#include "runtime/gs/gs_hd_renderer.h"
 +#include "runtime/gs/gs_hd_textures.h"
 +
@@ -1857,6 +1882,29 @@ index 0000000..3ed7192
 +            copy(from.texture, static_cast<float>(width) / static_cast<float>(from.width), static_cast<float>(height) / static_cast<float>(from.height), gain, 2, false);
 +        }
 +
++        void giveBack(const HdPacket::Command &command)
++        {
++            const auto at = targets.find(command.target);
++            if (at == targets.end() || at->second.depth)
++                return;
++            const uint32_t width = std::min(command.width, at->second.width / scale), height = std::min(command.height, at->second.height / scale);
++            Target small;
++            allocate(small, width, height, GL_RGBA8);
++            GLuint frame = frameFor(small.texture, 0);
++            bindFrame(command.target, 0u);
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, frame);
++            glDisable(GL_SCISSOR_TEST);
++            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++            glBlitFramebuffer(0, 0, static_cast<GLint>(width * scale), static_cast<GLint>(height * scale), 0, 0, static_cast<GLint>(width), static_cast<GLint>(height), GL_COLOR_BUFFER_BIT, GL_LINEAR);
++            glBindFramebuffer(GL_FRAMEBUFFER, frame);
++            HdReturned returned{command.target, command.first, width, height, {}};
++            returned.pixels.resize(static_cast<size_t>(width) * height);
++            glReadPixels(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, returned.pixels.data());
++            glDeleteFramebuffers(1, &frame);
++            release(small);
++            hdQueue().giveBack(std::move(returned));
++        }
++
 +        // A target as it is now, for what reads it while drawing on it.
 +        GLuint copyOf(uint32_t id, const Target &from)
 +        {
@@ -2075,6 +2123,7 @@ index 0000000..3ed7192
 +                case HdPacket::Command::Kind::LoadColor: load(packet, command, false); break;
 +                case HdPacket::Command::Kind::LoadDepth: load(packet, command, true); break;
 +                case HdPacket::Command::Kind::KeepShown: keep(command); break;
++                case HdPacket::Command::Kind::GiveBack: giveBack(command); break;
 +                }
 +            }
 +            for (const uint32_t id : packet.freedTextures)
@@ -2147,10 +2196,10 @@ index 0000000..3ed7192
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
 new file mode 100644
-index 0000000..83daa4b
+index 0000000..148e33a
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
-@@ -0,0 +1,1300 @@
+@@ -0,0 +1,1426 @@
 +#include "runtime/gs/gs_hd_renderer.h"
 +
 +#include "runtime/gs/gs_texture_page_cache.h"
@@ -2179,6 +2228,7 @@ index 0000000..83daa4b
 +        constexpr uint64_t kKeepImages = 250u; // pictures
 +        constexpr uint32_t kLasting = 25u;     // pictures
 +        constexpr uint32_t kTrust = 25u;       // pictures without needing the CPU before it stops
++        constexpr uint32_t kMostWaits = 60u;    // blanks for what the card has to give back
 +        constexpr uint32_t kHold = 4u;         // pictures; the game draws everything anew in one or two
 +
 +        uint64_t mix(uint64_t hash, uint64_t value)
@@ -2369,8 +2419,25 @@ index 0000000..83daa4b
 +            m_spare.push_back(std::move(packet));
 +    }
 +
++    void HdQueue::giveBack(HdReturned returned)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        m_returned.push_back(std::move(returned));
++    }
++
++    bool HdQueue::takeBack(HdReturned &returned)
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        if (m_returned.empty())
++            return false;
++        returned = std::move(m_returned.front());
++        m_returned.erase(m_returned.begin());
++        return true;
++    }
++
 +    void HdRecorder::reset()
 +    {
++        m_awaiting = 0u;
 +        m_targets.clear();
 +        m_textures.clear();
 +        m_images.clear();
@@ -2466,11 +2533,103 @@ index 0000000..83daa4b
 +        m_missed = true;
 +        if (!m_alone)
 +            return;
++        askBack();
 +        m_alone = false;
 +        m_hold = kHold;
 +        m_needed = m_good > 500u ? kTrust : std::min(m_needed * 2u, 200u);
 +        m_good = 0u;
 +        std::fprintf(stderr, "[hd] picture %llu: the CPU draws again (%s, page %u)\n", static_cast<unsigned long long>(m_picture), reason, page);
++    }
++
++    // The CPU takes over with a memory that lacks what the card drew alone. The game draws most of it anew, but not all:
++    // Shrek 2 keeps a photo of the level there for as long as it is paused.
++    void HdRecorder::askBack()
++    {
++        if (!m_memory || !m_packet)
++            return;
++        ++m_request;
++        m_awaiting = m_waited = 0u;
++        m_askedAt = ++m_clock;
++        m_lost.fill(0u);
++        for (Target &t : m_targets)
++        {
++            t.returned = false;
++            if (t.stale || t.kind >= 3u || t.counted || t.drawnAt == 0u)
++                continue;
++            bool any = false;
++            for (uint32_t block = t.base * 32u; block < std::min(kBlocks, (t.base + t.pages) * 32u); ++block)
++            {
++                const uint8_t lost = (outdated(block, true, false) ? 1u : 0u) | (t.topKnown && outdated(block, false, true) ? 2u : 0u);
++                m_lost[block] = lost;
++                any = any || lost != 0u;
++            }
++            if (!any)
++                continue;
++            HdPacket::Command command;
++            command.kind = HdPacket::Command::Kind::GiveBack;
++            command.target = t.id;
++            command.first = m_request;
++            command.width = t.bw * 64u;
++            command.height = t.height;
++            m_packet->commands.push_back(command);
++            m_newState = true;
++            ++m_awaiting;
++        }
++    }
++
++    void HdRecorder::bringBack()
++    {
++        for (HdReturned from; hdQueue().takeBack(from);)
++        {
++            if (m_awaiting == 0u || from.request != m_request)
++                continue;
++            --m_awaiting;
++            const auto at = std::find_if(m_targets.begin(), m_targets.end(), [&](const Target &t) { return t.id == from.target; });
++            if (at == m_targets.end() || from.pixels.size() < static_cast<size_t>(from.width) * from.height)
++                continue;
++            Target &t = *at;
++            const uint32_t psm = kKindPsm[t.kind];
++            const GSMem::PixelOffsetFn offset = GSMem::TargetPixelOffset(psm);
++            uint8_t *vram = m_memory();
++            if (!offset || !vram)
++                continue;
++            m_writtenAt = ++m_clock;
++            uint32_t blockWidth = 8u, blockHeight = 8u;
++            blockSize(psm, blockWidth, blockHeight);
++            for (uint32_t row = 0; row < from.height; row += blockHeight)
++                for (uint32_t column = 0; column < from.width; column += blockWidth)
++                {
++                    const uint32_t block = blockOf(t.base * 32u, t.bw, psm, column, row);
++                    const uint8_t lost = m_lost[block];
++                    if (lost == 0u)
++                        continue;
++                    m_lost[block] = 0u;
++                    const uint32_t mask = ((lost & 1u) != 0u ? 0x00FFFFFFu : 0u) | ((lost & 2u) != 0u ? 0xFF000000u : 0u);
++                    for (uint32_t y = row; y < std::min(row + blockHeight, from.height); ++y)
++                        for (uint32_t x = column; x < column + blockWidth; ++x)
++                        {
++                            const uint32_t color = from.pixels[static_cast<size_t>(y) * from.width + x];
++                            uint8_t *to = vram + (offset(t.base * 32u, t.bw, x, y) & (kBlocks * 256u - 1u));
++                            if (t.kind == 0u)
++                            {
++                                uint32_t was = 0u;
++                                std::memcpy(&was, to, 4u);
++                                was = (was & ~mask) | (color & mask);
++                                std::memcpy(to, &was, 4u);
++                            }
++                            else
++                            {
++                                const uint16_t small = static_cast<uint16_t>(((color >> 3u) & 0x1Fu) | ((color >> 6u) & 0x3E0u) | ((color >> 9u) & 0x7C00u) | ((color >> 16u) & 0x8000u));
++                                std::memcpy(to, &small, 2u);
++                            }
++                        }
++                    if ((lost & 1u) != 0u)
++                        m_blockLow[block] = m_clock;
++                    if ((lost & 2u) != 0u)
++                        m_blockTop[block] = m_clock;
++                }
++            t.returned = true;
++        }
 +    }
 +
 +    bool HdRecorder::outdatedArea(uint32_t base, uint32_t bw, uint32_t psm, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t &page) const
@@ -2597,6 +2756,9 @@ index 0000000..83daa4b
 +        std::fill(m_pageLow.begin() + std::min(t.base, end), m_pageLow.begin() + end, m_clock);
 +        if (top || (t.kind != 0u && t.kind != 4u))
 +            std::fill(m_pageTop.begin() + std::min(t.base, end), m_pageTop.begin() + end, m_clock);
++        if (m_awaiting != 0u)
++            for (uint32_t block = std::min(t.base, end) * 32u; block < end * 32u; ++block)
++                m_lost[block] &= top || t.kind != 0u ? 0u : 2u;
 +        for (Target &other : m_targets)
 +            if (&other != &t && overlap(t.base, pages, other.base, other.pages))
 +                other.stale = true;
@@ -3031,6 +3193,7 @@ index 0000000..83daa4b
 +                m_blockLow[block] = m_clock;
 +                if (!twentyFour)
 +                    m_blockTop[block] = m_clock;
++                m_lost[block] = 0u;
 +            }
 +            if (shrinking)
 +            {
@@ -3352,6 +3515,7 @@ index 0000000..83daa4b
 +                    m_blockLow[block] = m_clock;
 +                if (top)
 +                    m_blockTop[block] = m_clock;
++                m_lost[block] &= (low ? 0u : 1u) | (top ? 0u : 2u);
 +                lowest = std::min(lowest, block);
 +                highest = std::max(highest, block);
 +            }
@@ -3374,12 +3538,14 @@ index 0000000..83daa4b
 +        m_writtenAt = ++m_clock;
 +        m_blockLow.fill(m_clock);
 +        m_blockTop.fill(m_clock);
++        m_lost.fill(0u);
 +        for (Target &t : m_targets)
 +            t.stale = true;
 +    }
 +
 +    void HdRecorder::endPicture(bool full, uint32_t shown, uint32_t shownBw)
 +    {
++        bringBack();
 +        ++m_picture;
 +        m_pictureAt = m_clock;
 +        for (Target &t : m_targets)
@@ -3403,9 +3569,18 @@ index 0000000..83daa4b
 +            m_gaveUp = false;
 +        }
 +        // More blanks than pictures may go by, and it is the pictures that leave the memory whole.
-+        if (m_hold != 0u && (m_finished || !m_finishes) && --m_hold == 0u)
++        const bool waits = m_awaiting != 0u && m_hold == 1u && ++m_waited < kMostWaits;
++        if (m_hold != 0u && (m_finished || !m_finishes) && !waits && --m_hold == 0u)
 +        {
++            // What came back and was left alone since is the same in both, and sharper on the card.
++            std::vector<uint32_t> same;
++            for (const Target &t : m_targets)
++                if (t.returned && !t.stale && t.drawnAt < m_askedAt)
++                    same.push_back(t.id);
 +            wroteAll();
++            for (Target &t : m_targets)
++                t.stale = std::find(same.begin(), same.end(), t.id) == same.end();
++            m_awaiting = 0u;
 +            m_unrepeatedAt = m_clock;
 +            m_kept = false;
 +            m_missed = true;
