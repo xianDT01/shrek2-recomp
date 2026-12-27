@@ -1,6 +1,6 @@
 # Compila el C++ generado (generated\) junto con el runtime de PS2Recomp.
 # -ConfigureOnly: solo prepara la compilacion.
-param([switch]$ConfigureOnly, [int]$Jobs = 14, [string]$OptLevel = '-O1')
+param([switch]$ConfigureOnly, [int]$Jobs = 8, [string]$OptLevel = '-O1')
 
 . "$PSScriptRoot\env.ps1"
 $ErrorActionPreference = 'Continue'

@@ -412,10 +412,10 @@ index 0000000..22cfadf
 +#endif
 diff --git a/ps2xRuntime/include/runtime/ps2_host_settings.h b/ps2xRuntime/include/runtime/ps2_host_settings.h
 new file mode 100644
-index 0000000..372d9e4
+index 0000000..a606789
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/ps2_host_settings.h
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,137 @@
 +#ifndef PS2_HOST_SETTINGS_H
 +#define PS2_HOST_SETTINGS_H
 +
@@ -457,6 +457,7 @@ index 0000000..372d9e4
 +        int anisotropy = 16; // samples for textures seen at an angle, with more detail
 +        bool replaceTextures = true; // with those in the folder texturas, with more detail
 +        bool saveTextures = false;   // the game's, to texturas/volcado
++        int fps = 0; // pictures per second, for games that can change them. 0: the game's own, -1: as many as possible
 +        bool showFps = false;
 +        int volume = 100;
 +        bool muteUnfocused = false;
@@ -487,8 +488,10 @@ index 0000000..372d9e4
 +    int windowWidth(const HostSettings &settings, int height);
 +    void stepDetail(HostSettings &settings, int by);
 +    void stepAnisotropy(HostSettings &settings, int by);
++    void stepFps(HostSettings &settings, int by);
 +    std::string detailName(const HostSettings &settings);
 +    std::string anisotropyName(const HostSettings &settings);
++    std::string fpsName(const HostSettings &settings);
 +    const char *settingName(Aspect value);
 +    const char *settingName(Filter value);
 +    const char *settingName(Effect value);
@@ -1379,10 +1382,10 @@ index e69e2f0..6538acf 100644
          switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
 diff --git a/ps2xRuntime/src/lib/ps2_host_settings.cpp b/ps2xRuntime/src/lib/ps2_host_settings.cpp
 new file mode 100644
-index 0000000..15414f4
+index 0000000..bd579af
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_host_settings.cpp
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,347 @@
 +#include "runtime/ps2_host_settings.h"
 +#include "ps2_host_backend.h"
 +
@@ -1419,6 +1422,7 @@ index 0000000..15414f4
 +            visit("anisotropy", s.anisotropy);
 +            visit("replace_textures", s.replaceTextures);
 +            visit("save_textures", s.saveTextures);
++            visit("fps", s.fps);
 +            visit("show_fps", s.showFps);
 +            visit("volume", s.volume);
 +            visit("mute_unfocused", s.muteUnfocused);
@@ -1439,6 +1443,7 @@ index 0000000..15414f4
 +
 +        constexpr int kDetails[] = {0, 2, 4, 6, 8};
 +        constexpr int kAnisotropies[] = {0, 2, 4, 8, 16};
++        constexpr int kFps[] = {0, 30, 60, 120, 140, -1};
 +        template <size_t Count>
 +        int stepped(const int (&values)[Count], int value, int by)
 +        {
@@ -1451,6 +1456,7 @@ index 0000000..15414f4
 +        {
 +            s.detail = stepped(kDetails, s.detail, 0);
 +            s.anisotropy = stepped(kAnisotropies, s.anisotropy, 0);
++            s.fps = stepped(kFps, s.fps, 0);
 +            if (static_cast<int>(s.aspect) < 0 || s.aspect >= Aspect::Count)
 +                s.aspect = Aspect::Tv43;
 +            if (static_cast<int>(s.filter) < 0 || s.filter >= Filter::Count)
@@ -1649,6 +1655,13 @@ index 0000000..15414f4
 +
 +    void stepDetail(HostSettings &settings, int by) { settings.detail = stepped(kDetails, settings.detail, by); }
 +    void stepAnisotropy(HostSettings &settings, int by) { settings.anisotropy = stepped(kAnisotropies, settings.anisotropy, by); }
++
++    void stepFps(HostSettings &settings, int by) { settings.fps = stepped(kFps, settings.fps, by); }
++
++    std::string fpsName(const HostSettings &settings)
++    {
++        return settings.fps == 0 ? "Original" : settings.fps < 0 ? "Ilimitado" : std::to_string(settings.fps);
++    }
 +
 +    std::string detailName(const HostSettings &settings)
 +    {
@@ -2526,10 +2539,10 @@ index 0000000..d0cb3bf
 +}
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-index a3280a8..087bf57 100644
+index a3280a8..1b17a73 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-@@ -81,6 +81,69 @@ namespace
+@@ -81,6 +81,116 @@ namespace
          return 0u;
      }
  
@@ -2596,10 +2609,57 @@ index a3280a8..087bf57 100644
 +        {unpackPlain<1, 1>, unpackPlain<1, 2>, unpackPlain<1, 3>, unpackPlain<1, 4>},
 +        {unpackPlain<2, 1>, unpackPlain<2, 2>, unpackPlain<2, 3>, unpackPlain<2, 4>}};
 +
++    // UNPACK with a mask but no row addition or fill writes. Each field takes the data, a row or column value, or
++    // stays, as the mask says for the first cycles, the fourth one standing for the rest.
++    template <uint32_t Vl, uint32_t Components>
++    void unpackMasked(uint8_t *memory, uint32_t address, uint32_t run, uint32_t skip, const uint8_t *source, uint32_t count, bool zeroExtend,
++                      uint32_t mask, const uint32_t *row, const uint32_t *col)
++    {
++        constexpr uint32_t kBytes = Components * (4u >> Vl);
++        alignas(16) uint32_t taken[4][4]{}, filled[4][4]{}, stays[4][4]{};
++        for (uint32_t cycle = 0u; cycle < 4u; ++cycle)
++            for (uint32_t field = 0u; field < 4u; ++field)
++            {
++                const uint32_t from = (mask >> ((cycle * 4u + field) * 2u)) & 3u;
++                if (from == 1u || from == 2u)
++                    filled[cycle][field] = from == 1u ? row[field] : col[cycle];
++                else if (from == 3u || (Components != 1u && field >= Components))
++                    stays[cycle][field] = UINT32_MAX;
++                else
++                    taken[cycle][field] = UINT32_MAX;
++            }
++        uint32_t done = 0u;
++        for (uint32_t i = 0u; i < count; ++i, source += kBytes)
++        {
++            const uint32_t cycle = std::min(done, 3u);
++            __m128i *dest = reinterpret_cast<__m128i *>(memory + (address & 0x3FFu) * 16u);
++            const __m128i data = _mm_and_si128(unpackVector<Vl, Components>(source, zeroExtend), _mm_load_si128(reinterpret_cast<const __m128i *>(taken[cycle])));
++            const __m128i old = _mm_and_si128(_mm_loadu_si128(dest), _mm_load_si128(reinterpret_cast<const __m128i *>(stays[cycle])));
++            _mm_storeu_si128(dest, _mm_or_si128(_mm_or_si128(data, old), _mm_load_si128(reinterpret_cast<const __m128i *>(filled[cycle]))));
++            ++address;
++            if (++done == run)
++            {
++                done = 0u;
++                address += skip;
++            }
++        }
++    }
++
++    using UnpackMaskedFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, const uint8_t *, uint32_t, bool, uint32_t, const uint32_t *, const uint32_t *);
++    constexpr UnpackMaskedFn kUnpackMasked[3][4] = {
++        {unpackMasked<0, 1>, unpackMasked<0, 2>, unpackMasked<0, 3>, unpackMasked<0, 4>},
++        {unpackMasked<1, 1>, unpackMasked<1, 2>, unpackMasked<1, 3>, unpackMasked<1, 4>},
++        {unpackMasked<2, 1>, unpackMasked<2, 2>, unpackMasked<2, 3>, unpackMasked<2, 4>}};
++
++    bool sameMicroMemory(const uint8_t *micro, uint32_t microSize, uint32_t address, const uint8_t *data, uint32_t size)
++    {
++        return size <= microSize - address && std::memcmp(micro + address, data, size) == 0;
++    }
++
      void uploadMicroMemory(uint8_t *micro, uint32_t microSize, uint32_t address,
                             const uint8_t *data, uint32_t size)
      {
-@@ -304,7 +367,50 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -304,7 +414,50 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
      if (sizeBytes == 0u)
          return;
  
@@ -2650,7 +2710,7 @@ index a3280a8..087bf57 100644
  
      while (pos + 4 <= sizeBytes)
      {
-@@ -335,6 +441,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -335,6 +488,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              continue;
          }
  
@@ -2664,7 +2724,7 @@ index a3280a8..087bf57 100644
          uint32_t cmd;
          memcpy(&cmd, data + pos, 4);
          pos += 4;
-@@ -348,7 +461,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -348,7 +508,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          vif1_regs.code = cmd;
          vif1_regs.num = num;
          if (irq)
@@ -2675,7 +2735,17 @@ index a3280a8..087bf57 100644
  
          if (opcode == VIF_NOP)
          {
-@@ -572,7 +688,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -477,7 +640,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+             if (sizeBytes - pos < mpgBytes)
+                 break;
+ 
+-            if (m_vu1Code)
++            // Many games upload the program they already have there, many times per picture.
++            if (m_vu1Code && !sameMicroMemory(m_vu1Code, PS2_VU1_CODE_SIZE, destAddr, data + pos, mpgBytes))
+             {
+                 uploadMicroMemory(m_vu1Code, PS2_VU1_CODE_SIZE, destAddr, data + pos, mpgBytes);
+                 markVU1CodeModified();
+@@ -572,7 +736,18 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
  
              const bool zeroExtend = (imm & 0x4000u) != 0u;
  
@@ -2686,11 +2756,16 @@ index a3280a8..087bf57 100644
 +            {
 +                kUnpackPlain[vl][vn](m_vu1Data, vuAddr, wl, cl - wl, data + pos, writeVectorCount, zeroExtend);
 +            }
++            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && vl < 3u && maskEnable && cl >= wl &&
++                     (addMode == 0u || addMode == 3u))
++            {
++                kUnpackMasked[vl][vn](m_vu1Data, vuAddr, wl, cl - wl, data + pos, writeVectorCount, zeroExtend, vif1_regs.mask, vif1_regs.row, vif1_regs.col);
++            }
 +            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
                  const uint8_t *srcBase = data + pos;
                  uint32_t srcIndex = 0u;
-@@ -780,4 +902,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -780,4 +955,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              continue;
          }
      }

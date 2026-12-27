@@ -325,7 +325,7 @@ index 9d859db..16fed08 100644
  // Additional VU0 operations
  #define PS2_VSQRT(x) sqrtf(x)
 diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
-index f7274a9..1faf7dd 100644
+index f7274a9..7b7ffde 100644
 --- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
 +++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
 @@ -7,7 +7,6 @@
@@ -336,7 +336,7 @@ index f7274a9..1faf7dd 100644
  #include <functional>
  #include <limits>
  #include <memory>
-@@ -16,6 +15,10 @@
+@@ -16,6 +15,15 @@
  #include <vector>
  
  struct GSRegisters;
@@ -344,10 +344,15 @@ index f7274a9..1faf7dd 100644
 +{
 +    class HdRecorder;
 +}
++
++namespace ps2x
++{
++    void keepDrawingPace();
++}
  
  class GSCpuBackend final : public GSRasterBackend
  {
-@@ -73,7 +76,7 @@ private:
+@@ -73,7 +81,7 @@ private:
              CaptureFrame,
          };
          Kind kind = Kind::Submit;
@@ -356,7 +361,7 @@ index f7274a9..1faf7dd 100644
          GSTex0Reg tex0{};
          GSTexClutReg texclut{};
          GSTransferCommand transfer{};
-@@ -84,13 +87,17 @@ private:
+@@ -84,13 +92,17 @@ private:
      };
  
      void Enqueue(Command &&command);
@@ -375,7 +380,7 @@ index f7274a9..1faf7dd 100644
      void LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
      void BeginTransferNow(const GSTransferCommand &command);
      void UploadImageNow(const uint8_t *data, uint32_t sizeBytes);
-@@ -176,6 +183,8 @@ private:
+@@ -176,6 +188,8 @@ private:
          RasterStats *stats = nullptr;
          // Set for a band of a queued batch, whose primitives never sample memory the batch writes.
          bool batched = false;
@@ -384,7 +389,7 @@ index f7274a9..1faf7dd 100644
  
          bool ownsRow(int y) const
          {
-@@ -206,8 +215,10 @@ private:
+@@ -206,8 +220,10 @@ private:
          }
      };
      class RasterWorkers;
@@ -397,7 +402,7 @@ index f7274a9..1faf7dd 100644
      using RowWeights = std::array<uint64_t, kRowGroups>;
      struct RowRange
      {
-@@ -222,12 +233,32 @@ private:
+@@ -222,12 +238,32 @@ private:
      void DrawPrimitiveRows(const GSPrimitiveBatch &batch, const RasterContext &raster);
      void PrepareTexturePageCache(const GSDrawState &state);
      void QueuePrimitive(const GSPrimitiveBatch &batch);
@@ -430,7 +435,7 @@ index f7274a9..1faf7dd 100644
      void LaunchInFlight(bool tracked, bool inlineBand);
      void RasterizeInFlightBand(uint32_t index);
      void FinishTracked();
-@@ -376,9 +407,15 @@ private:
+@@ -376,9 +412,17 @@ private:
      mutable std::mutex m_queueMutex;
      mutable std::condition_variable m_queueReady;
      mutable std::condition_variable m_queueProgress;
@@ -446,10 +451,12 @@ index f7274a9..1faf7dd 100644
 +    uint64_t m_stagedTick = 0;
 +    std::atomic<uint64_t> m_queueSubmitted{0};
 +    std::atomic<uint64_t> m_queueCompleted{0};
++    uint64_t m_paceMark = 0u; // what was queued when the game ended its previous picture
++    friend void ps2x::keepDrawingPace();
      bool m_queueStop = false;
      const GSRegisters *m_displayRegs = nullptr;
      uint64_t m_lastQueuedVSync = 0;
-@@ -387,6 +424,27 @@ private:
+@@ -387,6 +431,27 @@ private:
      std::vector<uint8_t> m_capturedVram;
      GSPresentationRequest m_capturedDisplay{};
      std::vector<uint8_t> m_captureScratch;
@@ -477,7 +484,7 @@ index f7274a9..1faf7dd 100644
      uint32_t m_rasterParticipants = 0;
      // Rebuilds the texture cache's copied page after a parallel draw into the page it holds.
      std::vector<uint8_t> m_pageRebuildScratch;
-@@ -409,10 +467,19 @@ private:
+@@ -409,10 +474,19 @@ private:
          std::vector<RowRange> bands;
          std::vector<uint32_t> order;
          std::bitset<512> kept;

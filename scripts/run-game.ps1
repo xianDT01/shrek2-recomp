@@ -21,8 +21,16 @@ public static class WinShot {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int how);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
 }
 '@
+
+# De una en una, tambien con las pruebas del port de MotoGP 3, que usa este mismo turno: la velocidad se mide sin compania.
+$turno = New-Object Threading.Mutex $false, 'Local\recomp-prueba'
+try { $mio = $turno.WaitOne(90000) } catch [Threading.AbandonedMutexException] { $mio = $true }
+if (-not $mio) { 'aviso: otra prueba sigue en marcha; la velocidad medida puede salir baja' }
 
 $env:PS2X_TRACE = '1'
 $Card = "$Root\tmp\cards\$Name\mc0"  # tarjeta de memoria propia y vacia: la de verdad (game\mc0) no se toca; -KeepCard sigue con la de la prueba anterior
@@ -61,6 +69,9 @@ foreach ($step in ($steps | Sort-Object T)) {
         [void][WinShot]::PostMessage($p.MainWindowHandle, 0x100, [IntPtr]$vk, [IntPtr]$l)
         "t=$t s: tecla $($step.Key)"; continue
     }
+    if ([WinShot]::IsIconic($p.MainWindowHandle)) { # minimizada no se puede capturar: vuelve detras de todo, sin quitar el foco
+        [void][WinShot]::ShowWindow($p.MainWindowHandle, 4); [void][WinShot]::SetWindowPos($p.MainWindowHandle, [IntPtr]1, 0, 0, 0, 0, 0x13); Start-Sleep -Milliseconds 200
+    }
     $r = New-Object WinShot+RECT
     [void][WinShot]::GetWindowRect($p.MainWindowHandle, [ref]$r)
     $bmp = New-Object Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
@@ -72,6 +83,7 @@ foreach ($step in ($steps | Sort-Object T)) {
 while (-not $p.HasExited -and $sw.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 100 }
 if ($p.HasExited) { "TERMINO SOLO a los $([math]::Round($sw.Elapsed.TotalSeconds,1)) s, codigo 0x{0:X}" -f $p.ExitCode }
 else { Stop-Process -Id $p.Id -Force; $p.WaitForExit(); "cerrado tras $Seconds s" }
+if ($mio) { $turno.ReleaseMutex() }
 
 # Resumen: salta el arranque de raylib y agrupa las lineas repetidas.
 function Show-Log($file, $max) {

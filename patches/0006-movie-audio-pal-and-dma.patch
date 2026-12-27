@@ -495,10 +495,22 @@ index 44eaef4..3781c8a 100644
  
      void sceMpegResetDefaultPtsGap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index eeb72bc..cda77e9 100644
+index eeb72bc..2326149 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
-@@ -343,6 +343,12 @@ bool PS2Memory::initialize(size_t ramSize)
+@@ -248,6 +248,11 @@ static inline uint32_t gs_vram_offset(uint32_t basePage, uint32_t x, uint32_t y,
+     return basePage * 2048 + y * strideBytes + x * 4;
+ }
+ 
++static void forgetClockRegisters();
++
++// The last long DMA list, kept so that the next one does not have to grow again from nothing.
++static thread_local std::vector<uint8_t> g_spareChain;
++
+ PS2Memory::PS2Memory()
+     : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
+ {
+@@ -343,6 +348,12 @@ bool PS2Memory::initialize(size_t ramSize)
      m_path3MaskedFifo.clear();
      m_vif1PendingPath2ImageQwc = 0u;
      m_vif1PendingPath2DirectHl = false;
@@ -511,7 +523,57 @@ index eeb72bc..cda77e9 100644
      resetEeTimers();
  
      try
-@@ -1266,12 +1272,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -367,6 +378,7 @@ bool PS2Memory::initialize(size_t ramSize)
+ 
+         // Initialize I/O registers
+         m_ioRegisters.clear();
++        forgetClockRegisters();
+ 
+         // Initialize GS registers
+         memset(&gs_regs, 0, sizeof(gs_regs));
+@@ -416,6 +428,28 @@ void PS2Memory::resetEeTimers() noexcept
+     m_eeTimers = {};
+ }
+ 
++namespace
++{
++    // The registers looked at every time the clock advances. They stay where they are until the table is emptied.
++    struct ClockRegisters
++    {
++        const PS2Memory *owner = nullptr;
++        uint32_t *fromIpu = nullptr;
++        uint32_t *gifStat = nullptr;
++    };
++    ClockRegisters g_clockRegisters;
++
++    const ClockRegisters &clockRegisters(const PS2Memory *owner, std::unordered_map<uint32_t, uint32_t> &registers)
++    {
++        if (g_clockRegisters.owner != owner)
++            g_clockRegisters = {owner, &registers[0x1000B000u], &registers[0x10003020u]};
++        return g_clockRegisters;
++    }
++
++}
++
++static void forgetClockRegisters() { g_clockRegisters = {}; }
++
+ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+ {
+     if (eeCycles == 0u)
+@@ -431,11 +465,8 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
+     {
+     }
+ 
+-    constexpr uint32_t kGifStat = 0x10003020u;
+     constexpr uint32_t kGifFqcMask = 0x1F000000u;
+-    auto gifStatIt = m_ioRegisters.find(kGifStat);
+-    if (gifStatIt != m_ioRegisters.end())
+-        gifStatIt->second &= ~kGifFqcMask;
++    *clockRegisters(this, m_ioRegisters).gifStat &= ~kGifFqcMask;
+ 
+     uint32_t interruptMask = 0u;
+     for (size_t index = 0; index < m_eeTimers.size(); ++index)
+@@ -1266,12 +1297,26 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  m_path3Masked = false;
                  if (wasPath3Masked)
                      flushMaskedPath3Packets();
@@ -538,7 +600,17 @@ index eeb72bc..cda77e9 100644
          case 0x10003C30u:
              vif1_regs.mark = value & 0xFFFFu;
              vif1_regs.stat &= ~(1u << 6); // clear MRK flag on CPU write
-@@ -1439,6 +1459,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1379,7 +1424,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     // Only bounds runaway (circular) chains: a frame's display
+                     // list can hold several thousand tags.
+                     const int kMaxChainTags = 1 << 20;
+-                    std::vector<uint8_t> chainBuf;
++                    std::vector<uint8_t> chainBuf = std::move(g_spareChain);
++                    chainBuf.clear();
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
+@@ -1439,6 +1485,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      int tagsProcessed = 0;
                      uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
                      bool stalled = false;
@@ -546,7 +618,7 @@ index eeb72bc..cda77e9 100644
                      if (m_stalledDrainChannel == channelBase)
                          m_stalledDrainChannel = 0u;
  
-@@ -1566,7 +1587,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1566,7 +1613,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                          if (irq && tieEnabled)
                              endChain = true;
                          if (endChain)
@@ -557,7 +629,7 @@ index eeb72bc..cda77e9 100644
                      }
  
                      if (stalled)
-@@ -1578,7 +1602,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1578,7 +1628,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                      m_ioRegisters[channelBase + 0x00] = chcr;
  
@@ -567,7 +639,28 @@ index eeb72bc..cda77e9 100644
                      {
                          PendingTransfer pt;
                          pt.fromScratchpad = false;
-@@ -2264,11 +2289,31 @@ void PS2Memory::processPendingTransfers()
+@@ -1977,7 +2028,7 @@ size_t PS2Memory::pullToIpu(uint8_t *destination, size_t maxQuadwords)
+ void PS2Memory::serviceIpuDma()
+ {
+     static constexpr uint32_t kFromIpu = 0x1000B000u;
+-    uint32_t &chcr = m_ioRegisters[kFromIpu];
++    uint32_t &chcr = *clockRegisters(this, m_ioRegisters).fromIpu;
+     if ((chcr & 0x100u) == 0u)
+         return;
+     uint32_t &madr = m_ioRegisters[kFromIpu + 0x10u];
+@@ -2172,7 +2223,10 @@ void PS2Memory::processPendingTransfers()
+     {
+         if (!p.chainData.empty())
+         {
+-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
++            std::vector<uint8_t> chain = std::move(p.chainData);
++            processVIF1Data(chain.data(), static_cast<uint32_t>(chain.size()));
++            if (chain.capacity() > g_spareChain.capacity())
++                g_spareChain = std::move(chain);
+         }
+         else if (p.qwc > 0)
+         {
+@@ -2264,11 +2318,31 @@ void PS2Memory::processPendingTransfers()
      }
      if (hadVif1 && m_stalledDrainChannel != VIF1_CHANNEL)
      {
@@ -603,7 +696,7 @@ index eeb72bc..cda77e9 100644
  }
  
  void PS2Memory::queueCompletedDmacCause(uint32_t cause)
-@@ -2701,6 +2746,15 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2701,6 +2775,15 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          serviceIpuDma();
      }
  
@@ -619,7 +712,7 @@ index eeb72bc..cda77e9 100644
      if (address == 0x10003020u) // GIF_STAT
      {
          uint32_t stat = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-@@ -2728,7 +2782,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2728,7 +2811,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
                  return m_ioRegisters[address];
              }
              // A drain parked on DMAC stall control is genuinely still running.
@@ -629,7 +722,7 @@ index eeb72bc..cda77e9 100644
              if ((address & 0xFF) == 0x00)
              {
 diff --git a/ps2xTest/src/ps2_memory_tests.cpp b/ps2xTest/src/ps2_memory_tests.cpp
-index 826aed8..81fad5e 100644
+index 826aed8..ee7d0ae 100644
 --- a/ps2xTest/src/ps2_memory_tests.cpp
 +++ b/ps2xTest/src/ps2_memory_tests.cpp
 @@ -566,6 +566,57 @@ void register_ps2_memory_tests()
@@ -690,7 +783,55 @@ index 826aed8..81fad5e 100644
          tc.Run("VIF0 MPG masks and wraps micro memory addresses", [](TestCase &t)
          {
              PS2Memory mem;
-@@ -3111,6 +3162,31 @@ void register_ps2_memory_tests()
+@@ -894,6 +945,47 @@ void register_ps2_memory_tests()
+             t.Equals(w, preservedW, "mask=3 should write-protect destination field");
+         });
+ 
++        tc.Run("VIF masked UNPACK gives the same in every format as adding a row of zeros", [](TestCase &t)
++        {
++            uint32_t seed = 12345u;
++            const auto random = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8u ^ seed << 13u; };
++            uint32_t different = 0u;
++            PS2Memory mem; // one for all: it is large
++            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
++            for (uint32_t format = 0u; format < 12u; ++format)
++                for (uint32_t round = 0u; round < 60u; ++round)
++                {
++                    const uint32_t vl = format / 4u, vn = format % 4u, count = 1u + random() % 9u;
++                    const uint32_t wl = 1u + random() % 5u, cl = wl + random() % 4u, address = random() % 1024u;
++                    const uint32_t bytes = (count * (vn + 1u) * (4u >> vl) + 3u) & ~3u;
++                    std::vector<uint8_t> packet;
++                    appendU32(packet, makeVifCmd(0x20u, 0u, 0u)); // STMASK
++                    appendU32(packet, random());
++                    appendU32(packet, makeVifCmd(0x30u, 0u, 0u)); // STROW
++                    for (int i = 0; i < 4; ++i)
++                        appendU32(packet, 0u);
++                    appendU32(packet, makeVifCmd(0x31u, 0u, 0u)); // STCOL
++                    for (int i = 0; i < 4; ++i)
++                        appendU32(packet, random());
++                    appendU32(packet, makeVifCmd(0x01u, 0u, static_cast<uint16_t>(wl << 8u | cl)));
++                    appendU32(packet, makeVifCmd(static_cast<uint8_t>(0x70u | vn << 2u | vl), static_cast<uint8_t>(count), static_cast<uint16_t>(address | (random() & 0x4000u))));
++                    for (uint32_t i = 0u; i < bytes; i += 4u)
++                        appendU32(packet, random());
++                    std::vector<uint8_t> old(PS2_VU1_DATA_SIZE), results[2];
++                    for (uint8_t &byte : old)
++                        byte = static_cast<uint8_t>(random());
++                    for (uint32_t mode = 0u; mode < 2u; ++mode)
++                    {
++                        std::memcpy(mem.getVU1Data(), old.data(), old.size());
++                        mem.vif1_regs.mode = mode; // 1 goes through the general path
++                        mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
++                        results[mode].assign(mem.getVU1Data(), mem.getVU1Data() + old.size());
++                    }
++                    different += results[0] != results[1];
++                }
++            t.Equals(different, 0u, "both ways should leave the same memory");
++        });
++
+         tc.Run("VIF STMOD offset and difference modes apply to UNPACK data", [](TestCase &t)
+         {
+             PS2Memory mem;
+@@ -3111,6 +3203,31 @@ void register_ps2_memory_tests()
                  t.Equals(causes[0], 9u, "SPR_TO completion should use DMAC cause 9");
          });
  

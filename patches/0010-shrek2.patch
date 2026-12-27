@@ -202,10 +202,10 @@ index e0c4f5b..9b47674 100644
      uint64_t GetCurrentVSyncTick(PS2Runtime *runtime);
 diff --git a/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h b/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h
 new file mode 100644
-index 0000000..69aef72
+index 0000000..b69a20c
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,305 @@
 +#pragma once
 +
 +#include "runtime/gs/gs_types.h"
@@ -321,11 +321,12 @@ index 0000000..69aef72
 +        // Too far behind: everything waiting is dropped and the next packet has to start over.
 +        bool push(std::unique_ptr<HdPacket> packet);
 +        std::unique_ptr<HdPacket> pop();
++        size_t waiting();
 +        std::unique_ptr<HdPacket> reuse();
 +        void recycle(std::unique_ptr<HdPacket> packet);
 +
 +    private:
-+        static constexpr size_t kMost = 8;
++        static constexpr size_t kMost = 32; // when the card takes over, the window waits while the CPU ends what it had pending
 +        std::mutex m_mutex;
 +        std::vector<std::unique_ptr<HdPacket>> m_waiting;
 +        std::vector<std::unique_ptr<HdPacket>> m_spare;
@@ -574,6 +575,39 @@ index 0000000..07df908
 +    };
 +}
 \ No newline at end of file
+diff --git a/ps2xRuntime/include/runtime/ps2_frame_rate.h b/ps2xRuntime/include/runtime/ps2_frame_rate.h
+new file mode 100644
+index 0000000..6165d2a
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_frame_rate.h
+@@ -0,0 +1,26 @@
++#ifndef PS2_FRAME_RATE_H
++#define PS2_FRAME_RATE_H
++
++#include <cstdint>
++
++// For games that can draw at another rate than their television's. Emulated time stays the same: there are only
++// more or fewer vertical blanks in it.
++namespace ps2x
++{
++    // Vertical blanks per second from the next one on, 0: those of the television the game asked for.
++    void setFieldRate(int perSecond);
++    int fieldRate();
++
++    // Emulated time that has passed at vertical blanks, and the scheduler's way to add to it.
++    uint64_t fieldMicroseconds();
++    void addFieldMicroseconds(uint64_t passed);
++
++    // Pictures the game has finished, when its override counts them; 0: nobody does.
++    void countPicture();
++    uint64_t pictureCount();
++
++    // At the end of each picture: waits while the drawing is more than one behind.
++    void keepDrawingPace();
++}
++
++#endif
+\ No newline at end of file
 diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
 index 09f3d9c..06f1586 100644
 --- a/ps2xRuntime/include/runtime/ps2_memory.h
@@ -721,20 +755,24 @@ index dc83ae6..e749276 100644
      void SetVSyncFlag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 diff --git a/ps2xRuntime/src/lib/game_override_shrek2.cpp b/ps2xRuntime/src/lib/game_override_shrek2.cpp
 new file mode 100644
-index 0000000..aabd22c
+index 0000000..71e10f3
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/game_override_shrek2.cpp
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,527 @@
 +// Shrek 2 (Europe), SLES_523.82, main program SHREK2.ELF.
 +#include "game_overrides.h"
 +#include "ps2_runtime.h"
++#include "runtime/ps2_frame_rate.h"
 +#include "runtime/ps2_game_menu_row.h"
 +#include "runtime/ps2_host_settings.h"
 +#include "raylib.h"
 +#include "shrek2_pictures.h"
 +
++#include <algorithm>
 +#include <array>
 +#include <atomic>
++#include <cstdio>
++#include <cstdlib>
 +#include <cstring>
 +#include <mutex>
 +#include <string>
@@ -780,7 +818,19 @@ index 0000000..aabd22c
 +    // What is drawn flat over the picture (portraits, counters) has a width of its own, and so do its letters.
 +    constexpr uint32_t kHudWidth = 0x360AB4u, kHudFont = 0x367A18u, kFontWidth = 0x10u;
 +
++    // The game draws one picture every two vertical blanks and moves everything by the time a picture lasts: two
++    // sixtieths of a second times the factor below, 1.2 on a 50 Hz television. Its slow motion uses shorter steps.
++    constexpr uint32_t kEndScene = 0x2AEC18u;  // Platform::EndScene(vertical blanks per picture)
++    constexpr uint32_t kFieldCount = 0x2AEDA8u; // Platform::Count(), vertical blanks so far, for waits in seconds
++    constexpr uint32_t kFieldCounter = 0x369724u;
++    constexpr uint32_t kStepFactor = 0x387280u;
++    constexpr float kTelevisionFactor = 1.2f, kLongestFactor = 2.0f;
++    constexpr uint64_t kTelevisionField = 20000u; // microseconds
++    constexpr int kUnlimitedFields = 500;
++
 +    PS2Runtime::RecompiledFunction g_mallocInit = nullptr;
++    PS2Runtime::RecompiledFunction g_endScene = nullptr;
++    PS2Runtime::RecompiledFunction g_fieldCount = nullptr;
 +    PS2Runtime::RecompiledFunction g_load = nullptr;
 +    PS2Runtime::RecompiledFunction g_update = nullptr;
 +    PS2Runtime::RecompiledFunction g_draw = nullptr;
@@ -1152,6 +1202,61 @@ index 0000000..aabd22c
 +            (void)setWidth(rdram, font + kFontWidth, width);
 +        return wanted;
 +    }
++    // The step follows the time the last pictures really took, so a slow one does not slow the game down.
++    void endScene(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        static std::array<uint64_t, 8> s_times{};
++        static size_t s_at = 0u;
++        static uint64_t s_last = 0u, s_sum = 0u;
++        // PRUEBA
++        static const char *s_cycle = std::getenv("PS2X_FPS_CYCLE");
++        if (s_cycle && GetTime() > std::atof(s_cycle))
++        {
++            constexpr int kList[] = {0, 30, 60, 120, 140, -1};
++            ps2x::hostSettings().fps = kList[std::min(5, static_cast<int>((GetTime() - std::atof(s_cycle)) / 9.0))];
++        }
++        const int wanted = ps2x::hostSettings().fps;
++        const int fields = wanted < 0 ? kUnlimitedFields : wanted == 30 ? 60 : wanted;
++        const uint32_t each = wanted == 0 || wanted == 30 ? 2u : 1u;
++        const uint64_t now = ps2x::fieldMicroseconds();
++        const uint64_t shortest = wanted == 0 ? 0u : each * 1000000u / static_cast<uint64_t>(fields);
++        const uint64_t passed = std::clamp<uint64_t>(now - s_last, 0u, 66667u);
++        s_last = now;
++        s_sum += passed - s_times[s_at];
++        s_times[s_at] = passed;
++        s_at = (s_at + 1u) % s_times.size();
++        float factor = kTelevisionFactor;
++        if (wanted != 0)
++            factor = std::min(static_cast<float>(std::max(s_sum / s_times.size(), shortest)) * 30.0f / 1000000.0f, kLongestFactor);
++        std::memcpy(rdram + kStepFactor, &factor, sizeof(factor));
++        ps2x::setFieldRate(fields);
++        ps2x::countPicture();
++        ps2x::keepDrawingPace();
++        SET_GPR_U32(ctx, 4, each);
++        g_endScene(rdram, ctx, runtime);
++        static const bool s_log = std::getenv("PS2X_STEP_LOG") != nullptr;
++        if (s_log)
++        {
++            const uint32_t player = read32(rdram, 0x379830u);
++            float position[3] = {};
++            if (player != 0u)
++                std::memcpy(position, rdram + ((player + 0x60u) & PS2_RAM_MASK), sizeof(position));
++            std::fprintf(stderr, "[step] us=%llu factor=%.4f clock=%u player=%x %.3f %.3f %.3f\n", static_cast<unsigned long long>(now), factor, read32(rdram, 0x37B010u), player, position[0], position[1], position[2]);
++        }
++    }
++
++    void fieldCount(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
++    {
++        static bool s_started = false;
++        static uint32_t s_ahead = 0u;
++        const uint32_t fields = static_cast<uint32_t>(ps2x::fieldMicroseconds() / kTelevisionField);
++        if (!s_started)
++            s_ahead = read32(rdram, kFieldCounter) - fields;
++        s_started = true;
++        setReturnU32(ctx, fields + s_ahead);
++        ctx->pc = getRegU32(ctx, 31);
++    }
++
 +    void replace(PS2Runtime &runtime, uint32_t address, PS2Runtime::RecompiledFunction by, PS2Runtime::RecompiledFunction &original)
 +    {
 +        const PS2Runtime::RecompiledFunction current = runtime.lookupFunction(address);
@@ -1163,7 +1268,7 @@ index 0000000..aabd22c
 +
 +    void applyShrek2(PS2Runtime &runtime)
 +    {
-+        for (const uint32_t address : {kMallocInit, kMenuLoad, kMenuUpdate, kMenuDraw, kTextureLoad, kMenuSelect, kMenuIncrease, kMenuDecrease})
++        for (const uint32_t address : {kMallocInit, kMenuLoad, kMenuUpdate, kMenuDraw, kTextureLoad, kMenuSelect, kMenuIncrease, kMenuDecrease, kEndScene, kFieldCount})
 +            if (!runtime.hasFunction(address))
 +                return;
 +        replace(runtime, kMallocInit, &mallocInit, g_mallocInit);
@@ -1174,6 +1279,8 @@ index 0000000..aabd22c
 +        replace(runtime, kMenuSelect, &menuSelect, g_select);
 +        replace(runtime, kMenuIncrease, &menuIncrease, g_increase);
 +        replace(runtime, kMenuDecrease, &menuDecrease, g_decrease);
++        replace(runtime, kEndScene, &endScene, g_endScene);
++        replace(runtime, kFieldCount, &fieldCount, g_fieldCount);
 +        ps2x::setGameScreen({&applyRows, &updateWidescreen});
 +    }
 +}
@@ -2039,10 +2146,10 @@ index 0000000..3ed7192
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
 new file mode 100644
-index 0000000..3c9854e
+index 0000000..dcaba0a
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
-@@ -0,0 +1,1279 @@
+@@ -0,0 +1,1285 @@
 +#include "runtime/gs/gs_hd_renderer.h"
 +
 +#include "runtime/gs/gs_texture_page_cache.h"
@@ -2224,6 +2331,12 @@ index 0000000..3c9854e
 +        std::unique_ptr<HdPacket> packet = std::move(m_waiting.front());
 +        m_waiting.erase(m_waiting.begin());
 +        return packet;
++    }
++
++    size_t HdQueue::waiting()
++    {
++        std::lock_guard<std::mutex> lock(m_mutex);
++        return m_waiting.size();
 +    }
 +
 +    std::unique_ptr<HdPacket> HdQueue::reuse()

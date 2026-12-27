@@ -3,7 +3,7 @@
 ## Estado (27/12/2026)
 | Parte | Estado |
 |---|---|
-| Menús, historia inicial y primer nivel (Ciénaga) | Funcionan a 50 imágenes por segundo, que es la velocidad original |
+| Menús, historia inicial y primer nivel (Ciénaga) | Funcionan a 25 imágenes por segundo (una cada dos refrescos de 50), que es la velocidad original |
 | Guardar y cargar partida | Funcionan |
 | Mando | Funciona; probado con un GameSir Nova Lite por Bluetooth |
 | Ajustes gráficos en Opciones, con foto en la página derecha | Funcionan en el menú principal y en la pausa |
@@ -17,6 +17,7 @@
 - `Jugar.cmd` apunta en `tmp\jugar.txt` lo que llega del mando y lo que lee el juego (`PS2X_PAD_LOG=1`).
 - `PS2X_HD_LOG=1` dice por qué la tarjeta gráfica no puede dibujar sola una imagen.
 - `scripts\update-patches.ps1` guarda los cambios de PS2Recomp en `patches\` y comprueba que recrean los mismos archivos. Lo propio de Shrek 2 está en `0010-shrek2.patch`.
+- Las pruebas automáticas se turnan con las del port de MotoGP 3 mediante el mutex `Local\recomp-prueba`: esperan hasta 90 s.
 
 ## Hallazgos
 - `SHREK2.ELF` trae todos los símbolos; `scripts\asm.ps1` los usa.
@@ -29,10 +30,17 @@
 - **Fotos de los ajustes:** se leen de `MENU.PAK`, de la copia del jugador. En el repositorio no hay ninguna imagen.
 
 ## Pruebas
-- `ps2x_tests`: 586 de 586. IOP: 5 de 5 programas.
+- `ps2x_tests`: 587 de 587. IOP: 5 de 5 programas.
 - `gs_cache`: 43 de 45. Las dos que fallan (`alias_lanes`, `physical_tag_aliases`) ya fallaban antes de estos cambios.
 
 ## Pendiente
+- **Opciones de FPS (30, 60, 120, 140, ilimitado), a medias.** El motor ya las admite con `fps=` en los ajustes (0 = original, -1 = ilimitado), pero todavía no salen en el menú.
+  - Hecho: la velocidad del juego es la correcta en todos los modos, porque `endScene` en `game_override_shrek2.cpp` cambia el paso de tiempo (`0x387280`).
+  - Falta rendimiento: el primer nivel se queda en unas 57 imágenes por segundo. Lo limita el hilo del juego. Siguiente ahorro: `advanceEeTimers` (6 %) y las copias de triángulos a la cola en `EnqueueStaged`.
+  - Falta quitar el ruido de color detrás del libro al pasar página: el dibujo vuelve al procesador (`a texture is read, page 444`) y se ve memoria vieja.
+  - Falta la fila en Gráficos (`enum GraphicsRow`, `shrek2::Photo` y su dibujo) y en `ps2_settings_menu.cpp`, donde el texto "50 es la velocidad completa" ya no vale.
+  - Falta quitar el código de prueba `PS2X_FPS_CYCLE` y probar cada opción por separado, en 4:3 y en 16:9.
+  - Mirar: en modo original hubo 6 cortes breves de sonido al cargar el nivel (sin comparar con la versión anterior).
 - Jugar los demás niveles y la historia sin saltar escenas.
 - Al cambiar la forma de pantalla con el libro abierto, el libro no toma la proporción nueva hasta que se cierra y se vuelve a abrir.
 - En el menú principal, el dibujo vuelve un momento al procesador al pasar algunas páginas. No se aprecia en pantalla.
