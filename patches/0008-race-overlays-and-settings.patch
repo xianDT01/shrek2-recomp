@@ -382,10 +382,10 @@ index 7397a14..7349602 100644
  }
 diff --git a/ps2xRuntime/include/runtime/ps2_game_menu_row.h b/ps2xRuntime/include/runtime/ps2_game_menu_row.h
 new file mode 100644
-index 0000000..22cfadf
+index 0000000..ec06b7a
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/ps2_game_menu_row.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,27 @@
 +#ifndef PS2_GAME_MENU_ROW_H
 +#define PS2_GAME_MENU_ROW_H
 +
@@ -402,10 +402,13 @@ index 0000000..22cfadf
 +        void (*menuRows)(const Rectangle &picture) = nullptr;
 +        // Turns the game's 16:9 drawing on while it is wanted and tells whether it is on.
 +        bool (*widescreen)(uint8_t *rdram, bool wanted) = nullptr;
++        // It follows HostSettings::fps.
++        bool framesPerSecond = false;
 +    };
 +    void setGameScreen(const GameScreen &screen);
 +
 +    void drawGameMenuRows(const Rectangle &picture);
++    bool gameHasFps();
 +    bool updateGameWidescreen(uint8_t *rdram, bool wanted);
 +}
 +
@@ -1382,10 +1385,10 @@ index e69e2f0..6538acf 100644
          switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
 diff --git a/ps2xRuntime/src/lib/ps2_host_settings.cpp b/ps2xRuntime/src/lib/ps2_host_settings.cpp
 new file mode 100644
-index 0000000..bd579af
+index 0000000..ee52bfd
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_host_settings.cpp
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,348 @@
 +#include "runtime/ps2_host_settings.h"
 +#include "ps2_host_backend.h"
 +
@@ -1443,7 +1446,8 @@ index 0000000..bd579af
 +
 +        constexpr int kDetails[] = {0, 2, 4, 6, 8};
 +        constexpr int kAnisotropies[] = {0, 2, 4, 8, 16};
-+        constexpr int kFps[] = {0, 30, 60, 120, 140, -1};
++        constexpr int kFps[] = {0, 30, 60};
++        constexpr int kKnownFps[] = {0, 30, 60, 120, 140, -1}; // the rest only by hand: few scenes reach them
 +        template <size_t Count>
 +        int stepped(const int (&values)[Count], int value, int by)
 +        {
@@ -1456,7 +1460,7 @@ index 0000000..bd579af
 +        {
 +            s.detail = stepped(kDetails, s.detail, 0);
 +            s.anisotropy = stepped(kAnisotropies, s.anisotropy, 0);
-+            s.fps = stepped(kFps, s.fps, 0);
++            s.fps = stepped(kKnownFps, s.fps, 0);
 +            if (static_cast<int>(s.aspect) < 0 || s.aspect >= Aspect::Count)
 +                s.aspect = Aspect::Tv43;
 +            if (static_cast<int>(s.filter) < 0 || s.filter >= Filter::Count)
@@ -2073,13 +2077,14 @@ index 8590f14..adfc68b 100644
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/ps2_settings_menu.cpp b/ps2xRuntime/src/lib/ps2_settings_menu.cpp
 new file mode 100644
-index 0000000..d0cb3bf
+index 0000000..69a8db1
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_settings_menu.cpp
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,464 @@
 +#include "ps2_settings_menu.h"
 +
 +#include "ps2_runtime.h"
++#include "runtime/ps2_game_menu_row.h"
 +#include "runtime/ps2_host_settings.h"
 +#include "imgui.h"
 +#include "raylib.h"
@@ -2341,13 +2346,16 @@ index 0000000..d0cb3bf
 +        rows.push_back(named("Forma de la imagen", s.aspect, "16:9 real usa el modo panorámico del propio juego. Al llenar la pantalla, la imagen se estira."));
 +        rows.push_back({"Detalle 3D", detailName(s), [&s](int by) { stepDetail(s, by); }, [&s] { stepDetail(s, 1); },
 +                        "Resolución a la que la tarjeta gráfica dibuja la escena. Si va lento, bájalo."});
++        if (gameHasFps())
++            rows.push_back({"Imágenes por segundo", fpsName(s), [&s](int by) { stepFps(s, by); }, [&s] { stepFps(s, 1); },
++                            "Con más, el movimiento es más suave. El juego va siempre a la misma velocidad."});
 +        rows.push_back({"Filtrado de texturas", anisotropyName(s), [&s](int by) { stepAnisotropy(s, by); }, [&s] { stepAnisotropy(s, 1); },
 +                        "Aclara el asfalto y los carteles vistos de lado."});
 +        rows.push_back(toggle("Texturas HD", s.replaceTextures, "Con detalle 2x o más: usa los PNG que haya en la carpeta «texturas», junto al juego."));
 +        rows.push_back(toggle("Guardar las originales", s.saveTextures, "Con detalle 2x o más: copia a «texturas/volcado» las que vayan saliendo, para retocarlas."));
 +        rows.push_back(named("Nitidez", s.filter, ""));
 +        rows.push_back(named("Efectos", s.effect, "Se aplican a la imagen ya terminada, marcadores incluidos."));
-+        rows.push_back(toggle("Mostrar velocidad", s.showFps, "50 es la velocidad completa del juego."));
++        rows.push_back(toggle("Mostrar velocidad", s.showFps, "Las imágenes que el juego dibuja cada segundo."));
 +        break;
 +    }
 +    case Page::Sound:
@@ -2539,10 +2547,10 @@ index 0000000..d0cb3bf
 +}
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-index a3280a8..1b17a73 100644
+index a3280a8..3c4b387 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-@@ -81,6 +81,116 @@ namespace
+@@ -81,6 +81,138 @@ namespace
          return 0u;
      }
  
@@ -2609,13 +2617,15 @@ index a3280a8..1b17a73 100644
 +        {unpackPlain<1, 1>, unpackPlain<1, 2>, unpackPlain<1, 3>, unpackPlain<1, 4>},
 +        {unpackPlain<2, 1>, unpackPlain<2, 2>, unpackPlain<2, 3>, unpackPlain<2, 4>}};
 +
-+    // UNPACK with a mask but no row addition or fill writes. Each field takes the data, a row or column value, or
-+    // stays, as the mask says for the first cycles, the fourth one standing for the rest.
++    // The rest of them but the fill writes: V4-5 colours, a mask, or the row added to the data (mode 1) and kept (mode 2).
++    // As the mask says for the first cycles, the fourth one standing for the rest, each field takes the data, a row or
++    // column value, or stays.
 +    template <uint32_t Vl, uint32_t Components>
 +    void unpackMasked(uint8_t *memory, uint32_t address, uint32_t run, uint32_t skip, const uint8_t *source, uint32_t count, bool zeroExtend,
-+                      uint32_t mask, const uint32_t *row, const uint32_t *col)
++                      uint32_t mask, uint32_t mode, uint32_t *row, const uint32_t *col)
 +    {
-+        constexpr uint32_t kBytes = Components * (4u >> Vl);
++        constexpr uint32_t kBytes = Vl == 3u ? 2u : Components * (4u >> (Vl & 3u));
++        const __m128i kept = Components == 2u ? _mm_set_epi32(-1, -1, 0, 0) : _mm_set_epi32(-1, 0, 0, 0);
 +        alignas(16) uint32_t taken[4][4]{}, filled[4][4]{}, stays[4][4]{};
 +        for (uint32_t cycle = 0u; cycle < 4u; ++cycle)
 +            for (uint32_t field = 0u; field < 4u; ++field)
@@ -2623,19 +2633,36 @@ index a3280a8..1b17a73 100644
 +                const uint32_t from = (mask >> ((cycle * 4u + field) * 2u)) & 3u;
 +                if (from == 1u || from == 2u)
 +                    filled[cycle][field] = from == 1u ? row[field] : col[cycle];
-+                else if (from == 3u || (Components != 1u && field >= Components))
-+                    stays[cycle][field] = UINT32_MAX;
 +                else
-+                    taken[cycle][field] = UINT32_MAX;
++                    (from == 3u ? stays : taken)[cycle][field] = UINT32_MAX;
 +            }
++        const bool adds = Vl != 3u && (mode == 1u || mode == 2u);
++        __m128i added = adds ? _mm_loadu_si128(reinterpret_cast<const __m128i *>(row)) : _mm_setzero_si128();
 +        uint32_t done = 0u;
 +        for (uint32_t i = 0u; i < count; ++i, source += kBytes)
 +        {
 +            const uint32_t cycle = std::min(done, 3u);
 +            __m128i *dest = reinterpret_cast<__m128i *>(memory + (address & 0x3FFu) * 16u);
-+            const __m128i data = _mm_and_si128(unpackVector<Vl, Components>(source, zeroExtend), _mm_load_si128(reinterpret_cast<const __m128i *>(taken[cycle])));
-+            const __m128i old = _mm_and_si128(_mm_loadu_si128(dest), _mm_load_si128(reinterpret_cast<const __m128i *>(stays[cycle])));
-+            _mm_storeu_si128(dest, _mm_or_si128(_mm_or_si128(data, old), _mm_load_si128(reinterpret_cast<const __m128i *>(filled[cycle]))));
++            const __m128i old = _mm_loadu_si128(dest);
++            __m128i value;
++            if constexpr (Vl == 3u)
++            {
++                uint16_t packed = 0;
++                std::memcpy(&packed, source, sizeof(packed));
++                value = _mm_setr_epi32(packed & 0x1F, (packed >> 5) & 0x1F, (packed >> 10) & 0x1F, packed >> 15);
++            }
++            else
++            {
++                value = unpackVector<Vl, Components>(source, zeroExtend);
++                if constexpr (Components == 2u || Components == 3u)
++                    value = _mm_or_si128(_mm_andnot_si128(kept, value), _mm_and_si128(kept, old));
++                value = _mm_add_epi32(value, added);
++                if (mode == 2u)
++                    added = value;
++            }
++            value = _mm_and_si128(value, _mm_load_si128(reinterpret_cast<const __m128i *>(taken[cycle])));
++            value = _mm_or_si128(value, _mm_and_si128(old, _mm_load_si128(reinterpret_cast<const __m128i *>(stays[cycle]))));
++            _mm_storeu_si128(dest, _mm_or_si128(value, _mm_load_si128(reinterpret_cast<const __m128i *>(filled[cycle]))));
 +            ++address;
 +            if (++done == run)
 +            {
@@ -2643,13 +2670,16 @@ index a3280a8..1b17a73 100644
 +                address += skip;
 +            }
 +        }
++        if (adds && mode == 2u)
++            _mm_storeu_si128(reinterpret_cast<__m128i *>(row), added);
 +    }
 +
-+    using UnpackMaskedFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, const uint8_t *, uint32_t, bool, uint32_t, const uint32_t *, const uint32_t *);
-+    constexpr UnpackMaskedFn kUnpackMasked[3][4] = {
++    using UnpackMaskedFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, const uint8_t *, uint32_t, bool, uint32_t, uint32_t, uint32_t *, const uint32_t *);
++    constexpr UnpackMaskedFn kUnpackMasked[4][4] = {
 +        {unpackMasked<0, 1>, unpackMasked<0, 2>, unpackMasked<0, 3>, unpackMasked<0, 4>},
 +        {unpackMasked<1, 1>, unpackMasked<1, 2>, unpackMasked<1, 3>, unpackMasked<1, 4>},
-+        {unpackMasked<2, 1>, unpackMasked<2, 2>, unpackMasked<2, 3>, unpackMasked<2, 4>}};
++        {unpackMasked<2, 1>, unpackMasked<2, 2>, unpackMasked<2, 3>, unpackMasked<2, 4>},
++        {nullptr, nullptr, nullptr, unpackMasked<3, 4>}};
 +
 +    bool sameMicroMemory(const uint8_t *micro, uint32_t microSize, uint32_t address, const uint8_t *data, uint32_t size)
 +    {
@@ -2659,7 +2689,7 @@ index a3280a8..1b17a73 100644
      void uploadMicroMemory(uint8_t *micro, uint32_t microSize, uint32_t address,
                             const uint8_t *data, uint32_t size)
      {
-@@ -304,7 +414,50 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -304,7 +436,50 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
      if (sizeBytes == 0u)
          return;
  
@@ -2710,7 +2740,7 @@ index a3280a8..1b17a73 100644
  
      while (pos + 4 <= sizeBytes)
      {
-@@ -335,6 +488,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -335,6 +510,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              continue;
          }
  
@@ -2724,7 +2754,7 @@ index a3280a8..1b17a73 100644
          uint32_t cmd;
          memcpy(&cmd, data + pos, 4);
          pos += 4;
-@@ -348,7 +508,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -348,7 +530,10 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
          vif1_regs.code = cmd;
          vif1_regs.num = num;
          if (irq)
@@ -2735,7 +2765,7 @@ index a3280a8..1b17a73 100644
  
          if (opcode == VIF_NOP)
          {
-@@ -477,7 +640,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -477,7 +662,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              if (sizeBytes - pos < mpgBytes)
                  break;
  
@@ -2745,7 +2775,7 @@ index a3280a8..1b17a73 100644
              {
                  uploadMicroMemory(m_vu1Code, PS2_VU1_CODE_SIZE, destAddr, data + pos, mpgBytes);
                  markVU1CodeModified();
-@@ -572,7 +736,18 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -572,7 +758,19 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
  
              const bool zeroExtend = (imm & 0x4000u) != 0u;
  
@@ -2756,16 +2786,17 @@ index a3280a8..1b17a73 100644
 +            {
 +                kUnpackPlain[vl][vn](m_vu1Data, vuAddr, wl, cl - wl, data + pos, writeVectorCount, zeroExtend);
 +            }
-+            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && vl < 3u && maskEnable && cl >= wl &&
-+                     (addMode == 0u || addMode == 3u))
++            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && (vl < 3u || vn == 3u) && cl >= wl &&
++                     !(maskEnable && addMode == 2u))
 +            {
-+                kUnpackMasked[vl][vn](m_vu1Data, vuAddr, wl, cl - wl, data + pos, writeVectorCount, zeroExtend, vif1_regs.mask, vif1_regs.row, vif1_regs.col);
++                kUnpackMasked[vl][vn](m_vu1Data, vuAddr, wl, cl - wl, data + pos, writeVectorCount, zeroExtend, maskEnable ? vif1_regs.mask : 0u,
++                                      addMode, vif1_regs.row, vif1_regs.col);
 +            }
 +            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
                  const uint8_t *srcBase = data + pos;
                  uint32_t srcIndex = 0u;
-@@ -780,4 +955,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -780,4 +978,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
              continue;
          }
      }
@@ -2941,11 +2972,12 @@ index f5fbe70..6753841 100644
              setRegU32(ctx, 4, 0u);
 diff --git a/ps2xTest/src/ps2_host_features_tests.cpp b/ps2xTest/src/ps2_host_features_tests.cpp
 new file mode 100644
-index 0000000..8423dc5
+index 0000000..487d46c
 --- /dev/null
 +++ b/ps2xTest/src/ps2_host_features_tests.cpp
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,475 @@
 +#include "MiniTest.h"
++#include "runtime/gs/gs_cpu_backend.h"
 +#include "runtime/gs/gs_hd_renderer.h"
 +#include "runtime/gs/gs_hd_textures.h"
 +#include "runtime/ps2_host_settings.h"
@@ -3240,6 +3272,71 @@ index 0000000..8423dc5
 +            recorder.reads(0u, 8u, GS_PSM_CT32, 64u, 0u, 64u, 32u);
 +            t.IsTrue(!recorder.alone() && !picture(), "reading the picture brings the CPU back");
 +            recorder.configure({});
++            while (auto packet = hdQueue().pop())
++                hdQueue().recycle(std::move(packet));
++        });
++
++        tc.Run("a copy of the screen made halfway through a picture is not what the television shows", [](TestCase &t)
++        {
++            // Donkey's stomp in Shrek 2: the picture is copied aside, painted back bent, and only then copied to be shown.
++            const HdOptions before = hdOptions();
++            setHdOptions({1u, 0u, false, false});
++            {
++                std::vector<uint8_t> vram(4u << 20u, 0u);
++                GSRegisters regs{};
++                regs.pmode = 1u;
++                regs.dispfb1 = 8ull << 9u | static_cast<uint64_t>(GS_PSM_CT16) << 15u;
++                GSCpuBackend gs;
++                gs.Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
++                gs.SetDisplayRegisters(&regs);
++                gs.SetAsync(true);
++                GSPrimitiveBatch box{};
++                box.vertexCount = 2u;
++                box.state.prim.type = GS_PRIM_SPRITE;
++                box.state.context.frame = {160u, 8u, GS_PSM_CT32, 0u};
++                box.state.context.scissor = {0u, 511u, 0u, 447u};
++                box.state.context.zbuf.zmask = true;
++                box.state.context.test = 1ull << 16u | 1ull << 17u; // depth always passes
++                box.vertices[1].x = 512.0f;
++                box.vertices[1].y = 448.0f;
++                const auto copy = [&](uint32_t from, uint8_t fromPsm, uint32_t to, uint8_t toPsm)
++                {
++                    GSPrimitiveBatch batch = box;
++                    batch.state.prim.tme = batch.state.prim.fst = true;
++                    batch.state.context.frame = {to, 8u, toPsm, 0u};
++                    batch.state.context.tex0.tbp0 = from * 32u;
++                    batch.state.context.tex0.tbw = 8u;
++                    batch.state.context.tex0.psm = fromPsm;
++                    batch.state.context.tex0.tfx = 1u;
++                    batch.state.textureWidth = batch.state.textureHeight = 512u;
++                    batch.vertices[1].u = 512u * 16u;
++                    batch.vertices[1].v = 448u * 16u;
++                    gs.Submit(batch);
++                };
++                uint32_t shown = 0u, wrong = 0u;
++                for (int i = 0; i < 80; ++i)
++                {
++                    gs.Submit(box);
++                    copy(160u, GS_PSM_CT32, 320u, GS_PSM_CT16);
++                    if (i % 2 != 0)
++                        regs.vsyncTick.fetch_add(1u);
++                    copy(320u, GS_PSM_CT16, 160u, GS_PSM_CT32);
++                    copy(160u, GS_PSM_CT32, 0u, GS_PSM_CT16);
++                    if (i % 2 == 0)
++                        regs.vsyncTick.fetch_add(1u);
++                    gs.Flush();
++                    gs.Sync(GSSyncReason::Finish);
++                    while (auto packet = hdQueue().pop())
++                    {
++                        if (i >= 40)
++                            ++(packet->showsKept ? shown : wrong);
++                        hdQueue().recycle(std::move(packet));
++                    }
++                }
++                t.IsTrue(shown > 30u, "pictures are shown");
++                t.Equals(wrong, 0u, "always the finished one");
++            }
++            setHdOptions(before);
 +            while (auto packet = hdQueue().pop())
 +                hdQueue().recycle(std::move(packet));
 +        });

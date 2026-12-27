@@ -27,20 +27,20 @@
   - Pintar una página entera por franjas cuenta como borrarla, aunque lleve transparencia, si el papel es opaco y está en primer plano.
   - Una textura puede compartir memoria con una página que todavía se está pintando, hasta que acaba la imagen.
 - **16:9:** el ancho de la cámara está en `0x379948` (1,0 normal; 0,75 ancho). El marcador tiene el suyo en `0x360AB4`, y su letra en `+0x10` de la fuente a la que apunta `0x367A18`.
+- **FPS:** Gráficos ofrece Original, 30 y 60. En los ajustes, `fps=` admite además 120, 140 y -1 (ilimitado), solo a mano. La velocidad del juego no cambia: `endScene`, en `game_override_shrek2.cpp`, ajusta el paso de tiempo (`0x387280`).
+- **Golpe de Asno:** `ShockWaveFX` copia la pantalla a otra textura a mitad del dibujo y la pinta deformada. El motor tomaba esa copia por la imagen final; si la televisión pedía imagen en ese momento, el dibujo volvía al procesador, a la resolución original y a menos de la mitad de velocidad. Ahora `TrackFullFrame` no cambia de imagen por una copia que no va a una zona que la televisión muestre. Lo vigila la prueba «a copy of the screen made halfway through a picture…».
+- **Personajes:** R1 y L1 cambian entre Shrek, Fiona, Asno y Galletita; triángulo usa el poder. El bastón se lanza con salto y cuadrado.
 - **Fotos de los ajustes:** se leen de `MENU.PAK`, de la copia del jugador. En el repositorio no hay ninguna imagen.
 
 ## Pruebas
-- `ps2x_tests`: 587 de 587. IOP: 5 de 5 programas.
+- `ps2x_tests`: 588 de 588. IOP: 5 de 5 programas.
 - `gs_cache`: 43 de 45. Las dos que fallan (`alias_lanes`, `physical_tag_aliases`) ya fallaban antes de estos cambios.
 
 ## Pendiente
-- **Opciones de FPS (30, 60, 120, 140, ilimitado), a medias.** El motor ya las admite con `fps=` en los ajustes (0 = original, -1 = ilimitado), pero todavía no salen en el menú.
-  - Hecho: la velocidad del juego es la correcta en todos los modos, porque `endScene` en `game_override_shrek2.cpp` cambia el paso de tiempo (`0x387280`).
-  - Falta rendimiento: el primer nivel se queda en unas 57 imágenes por segundo. Lo limita el hilo del juego. Siguiente ahorro: `advanceEeTimers` (6 %) y las copias de triángulos a la cola en `EnqueueStaged`.
-  - Falta quitar el ruido de color detrás del libro al pasar página: el dibujo vuelve al procesador (`a texture is read, page 444`) y se ve memoria vieja.
-  - Falta la fila en Gráficos (`enum GraphicsRow`, `shrek2::Photo` y su dibujo) y en `ps2_settings_menu.cpp`, donde el texto "50 es la velocidad completa" ya no vale.
-  - Falta quitar el código de prueba `PS2X_FPS_CYCLE` y probar cada opción por separado, en 4:3 y en 16:9.
-  - Mirar: en modo original hubo 6 cortes breves de sonido al cargar el nivel (sin comparar con la versión anterior).
+- **Parar el tiempo con Fiona:** usa el mismo efecto que el golpe de Asno, pero no se ha probado con el arreglo. Lo probará el jugador cuando la historia le dé ese poder.
+- **Zumbido del bastón de Galletita:** el jugador notó que a veces no sonaba y después dijo que ya va bien. No se cambió nada del sonido ni se encontró la causa; en las pruebas sonó en todos los lanzamientos. Si vuelve: el juego solo lo pide al lanzar (`0x1C3340`) y no lo repite hasta que el bastón vuelve a la mano (`0x1C3D38`).
+- **60 FPS** no siempre llega a 60 en el nivel: en las últimas pruebas, 59 a 60 en 4:3 y unas 57 en 16:9 real. Lo limita el hilo del juego.
+- Con detalle 8 hubo tramos lentos en la escena inicial (26 a 46 refrescos por segundo, de 50) en una prueba. Sin investigar.
 - Jugar los demás niveles y la historia sin saltar escenas.
 - Al cambiar la forma de pantalla con el libro abierto, el libro no toma la proporción nueva hasta que se cierra y se vuelve a abrir.
-- En el menú principal, el dibujo vuelve un momento al procesador al pasar algunas páginas. No se aprecia en pantalla.
+- En el menú principal, el dibujo vuelve un momento al procesador al pasar algunas páginas. No se aprecia en pantalla. Pasó también una vez a 60 FPS y 16:9 al salir del cuento inicial, durante medio segundo (`a clear stopped halfway, page 460`).

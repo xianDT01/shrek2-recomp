@@ -1,5 +1,5 @@
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-index f42ccda..3f919ba 100644
+index f42ccda..217723c 100644
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 @@ -1,4 +1,9 @@
@@ -880,7 +880,7 @@ index f42ccda..3f919ba 100644
      if (enabled)
      {
          {
-@@ -1561,15 +2108,55 @@ void GSCpuBackend::SetDisplayRegisters(const GSRegisters *regs)
+@@ -1561,15 +2108,54 @@ void GSCpuBackend::SetDisplayRegisters(const GSRegisters *regs)
      m_lastQueuedVSync = regs ? regs->vsyncTick.load(std::memory_order_acquire) : 0u;
  }
  
@@ -917,7 +917,6 @@ index f42ccda..3f919ba 100644
 +        return;
 +    Command command;
 +    command.kind = Command::Kind::Submit;
-+    command.primitives = static_cast<uint32_t>(m_staged.size());
 +    EnqueueStaged(std::move(command));
 +}
 +
@@ -927,7 +926,7 @@ index f42ccda..3f919ba 100644
      {
          std::unique_lock<std::mutex> lock(m_queueMutex);
 -        m_queueProgress.wait(lock, [this]() { return m_queue.size() < kMaxQueuedCommands; });
-+        m_queueProgress.wait(lock, [this]() { return m_queue.size() + m_queuePrimitives.size() < kMaxQueuedCommands; });
++        m_queueProgress.wait(lock, [this]() { return m_queue.size() + m_queuedPrimitives < kMaxQueuedCommands; });
 +        wasEmpty = m_queue.empty();
          // Nothing was queued since the vblank, so this stream position is the vblank itself.
 -        if (m_displayRegs)
@@ -939,14 +938,19 @@ index f42ccda..3f919ba 100644
              if (tick != m_lastQueuedVSync)
              {
                  m_lastQueuedVSync = tick;
-@@ -1587,27 +2174,79 @@ void GSCpuBackend::Enqueue(Command &&command)
+@@ -1587,49 +2173,161 @@ void GSCpuBackend::Enqueue(Command &&command)
                  ++m_queueSubmitted;
              }
          }
 +        if (command.kind == Command::Kind::Submit)
 +        {
-+            m_queuePrimitives.insert(m_queuePrimitives.end(), m_staged.begin(), m_staged.end());
-+            m_staged.clear();
++            m_queuedPrimitives += m_staged.size();
++            command.primitives.swap(m_staged);
++            if (!m_sparePrimitives.empty())
++            {
++                m_staged.swap(m_sparePrimitives.back());
++                m_sparePrimitives.pop_back();
++            }
 +        }
          m_queue.push_back(std::move(command));
          ++m_queueSubmitted;
@@ -1012,23 +1016,30 @@ index f42ccda..3f919ba 100644
 +    GSRecorder recorder;
 +    // These trade places with the queue, so nothing allocates once they have grown.
 +    std::vector<Command> work;
-+    std::vector<GSPrimitiveBatch> primitives;
++    std::vector<std::vector<GSPrimitiveBatch>> spare;
      for (;;)
      {
 -        std::deque<Command> work;
++        for (Command &command : work)
++            if (command.primitives.capacity() != 0u)
++            {
++                command.primitives.clear();
++                spare.push_back(std::move(command.primitives));
++            }
 +        work.clear();
-+        primitives.clear();
          {
              std::unique_lock<std::mutex> lock(m_queueMutex);
++            for (auto &room : spare)
++                m_sparePrimitives.push_back(std::move(room));
++            spare.clear();
              GSStatTimer idleTimer(kTimeIdle);
-@@ -1615,21 +2254,70 @@ void GSCpuBackend::RunQueue()
+             m_queueReady.wait(lock, [this]() { return m_queueStop || !m_queue.empty(); });
              if (m_queue.empty())
                  return;
              work.swap(m_queue);
-+            primitives.swap(m_queuePrimitives);
++            m_queuedPrimitives = 0u;
          }
          m_queueProgress.notify_all();
-+        size_t nextPrimitive = 0u;
          for (Command &command : work)
          {
              try
@@ -1036,15 +1047,14 @@ index f42ccda..3f919ba 100644
 -                Execute(command);
 +                if (command.kind == Command::Kind::Submit)
 +                {
-+                    const GSPrimitiveBatch *first = primitives.data() + nextPrimitive;
-+                    nextPrimitive += command.primitives;
-+                    for (uint32_t i = 0; recorder.file && i < command.primitives; ++i)
++                    const GSPrimitiveBatch *first = command.primitives.data();
++                    for (size_t i = 0; recorder.file && i < command.primitives.size(); ++i)
 +                    {
 +                        recorder.put(static_cast<uint32_t>(command.kind));
 +                        recorder.put(first[i]);
 +                    }
 +                    GSStatTimer timer(kTimeSubmitOther);
-+                    SubmitNow(first, command.primitives);
++                    SubmitNow(first, command.primitives.size());
 +                }
 +                else
 +                {
@@ -1095,7 +1105,7 @@ index f42ccda..3f919ba 100644
              ++m_queueCompleted;
          }
          bool idle = false;
-@@ -1638,6 +2326,16 @@ void GSCpuBackend::RunQueue()
+@@ -1638,6 +2336,16 @@ void GSCpuBackend::RunQueue()
              idle = m_queue.empty();
          }
          m_queueProgress.notify_all();
@@ -1112,7 +1122,7 @@ index f42ccda..3f919ba 100644
          // Nothing else to do: rasterize what is batched now instead of when someone next reads.
          if (idle)
              FlushNow();
-@@ -1651,9 +2349,6 @@ void GSCpuBackend::Execute(Command &command)
+@@ -1651,9 +2359,6 @@ void GSCpuBackend::Execute(Command &command)
      uint32_t category = kTimeOther;
      switch (command.kind)
      {
@@ -1122,7 +1132,7 @@ index f42ccda..3f919ba 100644
      case Command::Kind::LoadClut:
          category = kTimeClut;
          break;
-@@ -1673,33 +2368,59 @@ void GSCpuBackend::Execute(Command &command)
+@@ -1673,33 +2378,61 @@ void GSCpuBackend::Execute(Command &command)
          break;
      }
      GSStatTimer timer(category);
@@ -1177,6 +1187,8 @@ index f42ccda..3f919ba 100644
 +        {
 +            const GSFrameReg shown = decodeDisplayFrame(decodePmode(command.display.pmode).enableCrt1 ? command.display.dispfb1 : command.display.dispfb2);
 +            m_hd->endPicture(full, shown.fbp, shown.fbw);
++            if (shown.fbp != m_shownFbps[0])
++                m_shownFbps = {shown.fbp, m_shownFbps[0]};
 +        }
 +        FollowHdOptions();
          break;
@@ -1185,7 +1197,7 @@ index f42ccda..3f919ba 100644
  }
  
  void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
-@@ -1718,15 +2439,23 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
+@@ -1718,15 +2451,23 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
  {
      if (!m_async)
      {
@@ -1214,7 +1226,7 @@ index f42ccda..3f919ba 100644
  }
  
  void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
-@@ -1882,9 +2611,12 @@ void GSCpuBackend::ResetNow()
+@@ -1882,9 +2623,12 @@ void GSCpuBackend::ResetNow()
  
  void GSCpuBackend::ResetUnlocked()
  {
@@ -1227,7 +1239,7 @@ index f42ccda..3f919ba 100644
      m_texturePageCache.Invalidate();
      m_transfer = {};
      m_transfer.direction = 3u;
-@@ -1895,9 +2627,89 @@ void GSCpuBackend::ResetUnlocked()
+@@ -1895,9 +2639,94 @@ void GSCpuBackend::ResetUnlocked()
      m_uploadCarryBytes = 0u;
  }
  
@@ -1262,6 +1274,11 @@ index f42ccda..3f919ba 100644
 +    const size_t base = static_cast<size_t>(ctx.tex0.tbp0) * 256u;
 +    const size_t bytes = static_cast<size_t>(ctx.tex0.tbw) * ((height + 31u) / 32u) * 8192u;
 +    if (base + bytes > m_vramSize)
++        return;
++    // Halfway through a picture some effects copy all of it aside to paint it back bent (Donkey's stomp in Shrek 2). The
++    // television may ask before the picture is finished, and what it has to get then is the last finished one.
++    const auto shown = [this](uint32_t fbp) { return fbp == m_shownFbps[0] || fbp == m_shownFbps[1]; };
++    if (sameSize && m_fullFrame && shown(m_fullFrame->destFbp) && !shown(ctx.frame.fbp))
 +        return;
 +    FlushPendingUnlocked(FlushReason::Capture);
 +    auto full = std::make_shared<FullFrame>();
@@ -1318,7 +1335,7 @@ index f42ccda..3f919ba 100644
      if (!m_vram || batch.vertexCount == 0u)
          return;
      if (gsStatsEnabled())
-@@ -1906,26 +2718,54 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
+@@ -1906,26 +2735,54 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
          if (batch.state.prim.tme)
              gsStats().texturedPrims.fetch_add(1u, std::memory_order_relaxed);
      }
@@ -1384,7 +1401,7 @@ index f42ccda..3f919ba 100644
              FlushPendingUnlocked(FlushReason::Clut);
      }
      if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
-@@ -1966,6 +2806,14 @@ void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclu
+@@ -1966,6 +2823,14 @@ void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclu
      const bool readsVram = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S || tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
      if (readsVram && m_pendingTracked && !m_texturePageCache.MatchesVram(m_vram))
          FlushPendingUnlocked(FlushReason::Clut);
@@ -1399,7 +1416,7 @@ index f42ccda..3f919ba 100644
      LoadClutUnlocked(tex0, texclut);
      if (readsVram)
          m_pendingClutReadIndex = m_pending.size();
-@@ -2029,7 +2877,9 @@ void GSCpuBackend::FlushNow()
+@@ -2029,7 +2894,9 @@ void GSCpuBackend::FlushNow()
  void GSCpuBackend::TextureFlushNow()
  {
      std::lock_guard<std::mutex> lock(m_mutex);
@@ -1410,7 +1427,7 @@ index f42ccda..3f919ba 100644
      m_texturePageCache.Invalidate();
  }
  
-@@ -2094,6 +2944,7 @@ void GSCpuBackend::SnapshotVramNow(std::vector<uint8_t> &out) const
+@@ -2094,6 +2961,7 @@ void GSCpuBackend::SnapshotVramNow(std::vector<uint8_t> &out) const
  
  void GSCpuBackend::CaptureFrameNow(const GSPresentationRequest &display)
  {
@@ -1418,7 +1435,7 @@ index f42ccda..3f919ba 100644
      {
          std::lock_guard<std::mutex> lock(m_mutex);
          FlushPendingUnlocked(FlushReason::Capture);
-@@ -2101,8 +2952,11 @@ void GSCpuBackend::CaptureFrameNow(const GSPresentationRequest &display)
+@@ -2101,8 +2969,11 @@ void GSCpuBackend::CaptureFrameNow(const GSPresentationRequest &display)
              return;
          m_captureScratch.resize(m_vramSize);
          std::memcpy(m_captureScratch.data(), m_vram, m_vramSize);
@@ -1430,7 +1447,7 @@ index f42ccda..3f919ba 100644
      m_capturedVram.swap(m_captureScratch);
      m_capturedDisplay = display;
  }
-@@ -2124,7 +2978,9 @@ void GSCpuBackend::PrepareTexturePageCache(const GSDrawState &state)
+@@ -2124,7 +2995,9 @@ void GSCpuBackend::PrepareTexturePageCache(const GSDrawState &state)
      const uint32_t maxY = ctx.scissor.y1;
      const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
      const PageSpan frame = pageSpan(GSInternal::framePageBaseToBlock(ctx.frame.fbp), fbw, ctx.frame.psm, 0u, 0u, maxX, maxY);
@@ -1441,7 +1458,7 @@ index f42ccda..3f919ba 100644
  
      uint32_t livePage = 0u;
      if (m_texturePageCache.LivePage(livePage))
-@@ -2270,6 +3126,13 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *
+@@ -2270,6 +3143,13 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *
      RasterStats stats;
      if (gsStatsEnabled())
          raster.stats = &stats;
@@ -1455,7 +1472,7 @@ index f42ccda..3f919ba 100644
      DrawPrimitiveRows(batch, raster);
      if (raster.stats)
          AddRasterStats(stats);
-@@ -2344,6 +3207,9 @@ namespace
+@@ -2344,6 +3224,9 @@ namespace
          case GS_PSM_CT24:
              withDepth(FormatTag<GS_PSM_CT24>{});
              return;
@@ -1465,7 +1482,7 @@ index f42ccda..3f919ba 100644
          default:
              write(FormatTag<kAny>{}, FormatTag<kAny>{});
              return;
-@@ -2613,7 +3479,10 @@ PS2_FORCE_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int
+@@ -2613,7 +3496,10 @@ PS2_FORCE_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int
                  const uint8_t dsel = pipe.dsel;
                  const uint8_t fix = pipe.fix;
  
@@ -1477,7 +1494,7 @@ index f42ccda..3f919ba 100644
                  {
                      if (sel == 0)
                          return cs;
-@@ -2624,9 +3493,9 @@ PS2_FORCE_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int
+@@ -2624,9 +3510,9 @@ PS2_FORCE_INLINE bool GSCpuBackend::WritePixelFor(const PixelPipeline &pipe, int
                  int cAlpha = (csel == 0) ? a : (csel == 1) ? da
                                                             : fix;
  
@@ -1490,7 +1507,7 @@ index f42ccda..3f919ba 100644
              }
              else
              {
-@@ -2729,7 +3598,7 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
+@@ -2729,7 +3615,7 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
              span.g[i] = applyFog(span.g[i], state.fogG);
              span.b[i] = applyFog(span.b[i], state.fogB);
          }
@@ -1499,7 +1516,7 @@ index f42ccda..3f919ba 100644
          const bool inside = rowInScissor && x >= ctx.scissor.x0 && x <= ctx.scissor.x1;
          mask[i] = inside ? static_cast<uint8_t>((writeMask.writeRgb ? 1u : 0u) | (writeMask.writeAlpha ? 2u : 0u) | (writeMask.writeDepth ? 4u : 0u)) : 0u;
          frameOff[i] = GSMem::TargetOffset<static_cast<GSMem::PixelStorageMode>(FramePsm)>(fbp, fbw, static_cast<u32>(x), static_cast<u32>(y));
-@@ -2743,10 +3612,11 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
+@@ -2743,10 +3629,11 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
  
      // Blended colour for every pixel, as if it passes and blends; the ordered loop below decides which
      // pixels use it. Integer arithmetic only, so lanes compute exactly what the scalar formula does.
@@ -1514,7 +1531,7 @@ index f42ccda..3f919ba 100644
      if (blends)
      {
          int i = 0;
-@@ -2791,7 +3661,7 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
+@@ -2791,7 +3678,7 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
                  const int32x4_t b = pick(bS, bD, cs, cd);
                  const int32x4_t d = pick(dS, dD, cs, cd);
                  const int32x4_t v = vaddq_s32(vshrq_n_s32(vmulq_s32(vsubq_s32(a, b), cAlpha), 7), d);
@@ -1523,7 +1540,7 @@ index f42ccda..3f919ba 100644
              };
              const int32x4_t br = channel(sr, dr);
              const int32x4_t bg = channel(sg, dg);
-@@ -2811,102 +3681,76 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
+@@ -2811,102 +3698,76 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
              }
          }
  #endif
@@ -1623,12 +1640,10 @@ index f42ccda..3f919ba 100644
 -                fbrgba |= 0x80000000u;
 -        }
 -        if (!passesDestinationAlphaTest(ctx.test, static_cast<uint8_t>(fpsm), rawFramebufferPixel))
-+        if (passes[i] == 0u)
-             continue;
+-            continue;
 -        bool zpass = false;
 -        switch (ztestMethod)
-+        if ((mask[i] & 3u) != 0u)
-         {
+-        {
 -        case 0:
 -            zpass = false;
 -            break;
@@ -1643,10 +1658,12 @@ index f42ccda..3f919ba 100644
 -            break;
 -        }
 -        if (!zpass)
--            continue;
++        if (passes[i] == 0u)
+             continue;
 -
 -        if (writesFramebuffer)
--        {
++        if ((mask[i] & 3u) != 0u)
+         {
 -            // A blending primitive reads the frame (frmw), so the blend above used this pixel's destination.
 -            if (blends && !(state.pabe && (a & 0x80u) == 0u))
 -            {
@@ -1680,7 +1697,7 @@ index f42ccda..3f919ba 100644
          }
          ++written;
      }
-@@ -2995,8 +3839,19 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
+@@ -2995,8 +3856,19 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
  void GSCpuBackend::ExpandClut(const GSDrawState &state, uint32_t *rgba)
  {
      const auto &tex = state.context.tex0;
@@ -1701,7 +1718,7 @@ index f42ccda..3f919ba 100644
  }
  
  GSCpuBackend::TextureSampler GSCpuBackend::MakeTextureSampler(const GSDrawState &state, GSMem::TexturePageCache &cache, const uint32_t *clut)
-@@ -3229,31 +4084,10 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
+@@ -3229,31 +4101,10 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
          const int texW = state.textureWidth;
          const int texH = state.textureHeight;
  
@@ -1737,7 +1754,7 @@ index f42ccda..3f919ba 100644
          // Texel coordinates depend only on the column or the row, so wrap them once per axis
          // with exactly the arithmetic SampleTexture applies to each pixel.
          const uint64_t clamp = ctx.clamp;
-@@ -3263,80 +4097,149 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
+@@ -3263,80 +4114,149 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
          const uint16_t maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
          const uint16_t minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
          const uint16_t maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
@@ -1812,16 +1829,16 @@ index f42ccda..3f919ba 100644
 +                                    columns[static_cast<size_t>(i)].frac, row.frac);
 +        };
 +        if (raster.readsFirst)
-         {
--            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
--            float texVf = v0f + (v1f - v0f) * ty;
--            const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH), texH, wrapV, minV, maxV, state.linearFilter);
++        {
 +            for (int y = firstY; y <= lastY; ++y)
 +                readRow(PrepareTextureAxis(rowAxis.at(y), texH, wrapV, minV, maxV, state.linearFilter),
 +                        rowTexels.data() + static_cast<size_t>(y - firstY) * static_cast<size_t>(width));
 +        }
 +        for (int y = firstY; y <= lastY; ++y)
-+        {
+         {
+-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
+-            float texVf = v0f + (v1f - v0f) * ty;
+-            const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH), texH, wrapV, minV, maxV, state.linearFilter);
 +            const TextureAxis row = PrepareTextureAxis(rowAxis.at(y), texH, wrapV, minV, maxV, state.linearFilter);
  
              if (raster.batched)
@@ -1927,7 +1944,7 @@ index f42ccda..3f919ba 100644
                      }
                  };
                  dispatchTargetFormats(pipe.fpsm, pipe.zpsm, writeRow);
-@@ -3399,9 +4302,9 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
+@@ -3399,9 +4319,9 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
      float fy2 = v2.y - static_cast<float>(ofy);
  
      int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
@@ -1939,7 +1956,7 @@ index f42ccda..3f919ba 100644
  
      minX = clampInt(minX, ctx.scissor.x0, ctx.scissor.x1);
      maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
-@@ -3410,7 +4313,8 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
+@@ -3410,7 +4330,8 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
      if (raster.firstRow(minY) > raster.lastRow(maxY))
          return;
      const PixelPipeline pipe = MakePixelPipeline(state, raster);
@@ -1949,7 +1966,7 @@ index f42ccda..3f919ba 100644
  
      float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
      if (std::fabs(denom) < 0.001f)
-@@ -3488,119 +4392,156 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
+@@ -3488,119 +4409,156 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
          if (spanX0 > spanX1)
              continue;
          testedPixels += static_cast<uint64_t>(spanX1 - spanX0 + 1);
@@ -1988,20 +2005,6 @@ index f42ccda..3f919ba 100644
 +                SpanPixels span;
 +                int skipped = 0;
 +                for (int i = 0; i < length; ++i)
-+                {
-+                    const float px = static_cast<float>(chunkX + i) + 0.5f;
-+                    const float w0 = ((edge0 * (px - fx2) + row0) * winding) * invAbsDenom;
-+                    const float w1 = ((edge1 * (px - fx2) + row1) * winding) * invAbsDenom;
-+                    const float w2 = 1.0f - w0 - w1;
-+                    span.x[i] = chunkX + i;
-+                    w0s[i] = w0;
-+                    w1s[i] = w1;
-+                    w2s[i] = w2;
-+                    outside[i] = static_cast<int>(w0 < -kEdgeEpsilon) | static_cast<int>(w1 < -kEdgeEpsilon) | static_cast<int>(w2 < -kEdgeEpsilon);
-+                    skipped += outside[i];
-+                }
-+                int count = length;
-+                if (skipped != 0)
                  {
 -                    float px = static_cast<float>(x) + 0.5f;
 -                    float w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
@@ -2012,6 +2015,20 @@ index f42ccda..3f919ba 100644
 -                    w1s[count] = w1;
 -                    w2s[count] = w2;
 -                    count += (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon) ? 0 : 1;
++                    const float px = static_cast<float>(chunkX + i) + 0.5f;
++                    const float w0 = ((edge0 * (px - fx2) + row0) * winding) * invAbsDenom;
++                    const float w1 = ((edge1 * (px - fx2) + row1) * winding) * invAbsDenom;
++                    const float w2 = 1.0f - w0 - w1;
++                    span.x[i] = chunkX + i;
++                    w0s[i] = w0;
++                    w1s[i] = w1;
++                    w2s[i] = w2;
++                    outside[i] = static_cast<int>(w0 < -kEdgeEpsilon) | static_cast<int>(w1 < -kEdgeEpsilon) | static_cast<int>(w2 < -kEdgeEpsilon);
++                    skipped += outside[i];
+                 }
++                int count = length;
++                if (skipped != 0)
++                {
 +                    count = 0;
 +                    for (int i = 0; i < length; ++i)
 +                    {
@@ -2023,7 +2040,7 @@ index f42ccda..3f919ba 100644
 +                    }
 +                    if (count == 0)
 +                        continue;
-                 }
++                }
 +                span.count = count;
                  insidePixels += static_cast<uint64_t>(count);
 +
@@ -2191,7 +2208,7 @@ index f42ccda..3f919ba 100644
                  };
                  dispatchTargetFormats(pipe.fpsm, pipe.zpsm, writeChunk);
              }
-@@ -3779,7 +4720,9 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch, const RasterContext &
+@@ -3779,7 +4737,9 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch, const RasterContext &
  void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
@@ -2202,7 +2219,7 @@ index f42ccda..3f919ba 100644
      m_transfer = command;
      m_transferState.x = command.trxpos.dsax;
      m_transferState.y = command.trxpos.dsay;
-@@ -3788,6 +4731,12 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
+@@ -3788,6 +4748,12 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
      m_transferState.direction = command.direction;
      m_transferState.localToHostPendingBytes = 0u;
      m_uploadCarryBytes = 0u;
@@ -2215,7 +2232,7 @@ index f42ccda..3f919ba 100644
  
      if (command.direction == 2u)
          PerformLocalToLocalTransfer();
-@@ -3795,10 +4744,29 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
+@@ -3795,10 +4761,29 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
          PerformLocalToHostTransfer();
  }
  
@@ -2246,7 +2263,7 @@ index f42ccda..3f919ba 100644
      if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
          return;
      if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
-@@ -4211,6 +5179,7 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
+@@ -4211,6 +5196,7 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
          behind = m_queueCompleted < m_queueSubmitted;
      }
      bool captured = false;
@@ -2254,7 +2271,7 @@ index f42ccda..3f919ba 100644
      {
          // The capture taken at this vblank pairs the display registers with the memory the game had
          // finished drawing by then. Live memory races the EE: between building the request and copying
-@@ -4231,17 +5200,37 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
+@@ -4231,17 +5217,37 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
              shown.display2 = m_capturedDisplay.display2;
              shown.bgcolor = m_capturedDisplay.bgcolor;
              shown.vsyncTick = m_capturedDisplay.vsyncTick;
@@ -2293,7 +2310,7 @@ index f42ccda..3f919ba 100644
  }
  
  PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationRequest &request)
-@@ -4252,7 +5241,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+@@ -4252,7 +5258,9 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
      // In interlaced field mode (SMODE2 INT=1, FFMD=0) each field reads alternate lines of the same
      // full-height buffer and a TV shows both, so the host presents the whole buffer instead of
      // line-doubling one field, which halved the vertical resolution.
@@ -2304,7 +2321,7 @@ index f42ccda..3f919ba 100644
      const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
      const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
      const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
-@@ -4275,6 +5266,14 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+@@ -4275,6 +5283,14 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                            std::vector<uint8_t> &pixels,
                            bool &usedPreferred) -> bool
      {
@@ -2319,7 +2336,7 @@ index f42ccda..3f919ba 100644
          selected = displayFrame;
          pixels.clear();
          usedPreferred = false;
-@@ -4304,6 +5303,12 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+@@ -4304,6 +5320,12 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                  break;
              }
          }

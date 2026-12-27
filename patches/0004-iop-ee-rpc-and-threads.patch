@@ -509,7 +509,7 @@ index cfacd16..72faa30 100644
      uint32_t m_vsyncTickAddress = 0;
      uint32_t m_gsVSyncCallback = 0;
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index bb22474..3211869 100644
+index bb22474..961aff6 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 @@ -1,3 +1,6 @@
@@ -589,7 +589,25 @@ index bb22474..3211869 100644
      constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
      constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
  
-@@ -127,6 +174,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+@@ -73,6 +120,9 @@ namespace
+     }
+ }
+ 
++// Cycles that have passed and the timers have not counted.
++static thread_local uint64_t g_lateTimerCycles = 0u;
++
+ EeScheduler::EeScheduler(PS2Runtime &runtime)
+     : m_runtime(runtime)
+ {
+@@ -112,6 +162,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+     m_timeSliceExpired = false;
+     m_insideInterrupt = false;
+     m_pendingEeTimerInterrupts = 0u;
++    g_lateTimerCycles = 0u;
+     m_eeCycle = 0u;
+     m_iopPendingEeCycles = 0u;
+     m_sliceEndCycle = kDefaultTimeSliceCycles;
+@@ -127,6 +178,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
      m_eventSequence = 0;
      m_invocationSequence = 0;
      m_vsyncTick = 0;
@@ -598,7 +616,7 @@ index bb22474..3211869 100644
      m_vsyncFlagAddress = 0;
      m_vsyncTickAddress = 0;
      m_gsVSyncCallback = 0;
-@@ -148,8 +197,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+@@ -148,8 +201,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
      main.status = EeThreadStatus::Ready;
      m_threads.emplace(main.id, std::move(main));
      m_readyQueues[0].push_back(kMainThreadId);
@@ -609,7 +627,7 @@ index bb22474..3211869 100644
                    EeEvent{EeEventType::VBlankStart, 0, 0});
      publishSnapshot();
  }
-@@ -303,6 +352,7 @@ void EeScheduler::run()
+@@ -303,6 +356,7 @@ void EeScheduler::run()
          {
              m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
              m_guestExecuting.store(true, std::memory_order_release);
@@ -617,7 +635,31 @@ index bb22474..3211869 100644
              function(m_rdram, &context, &m_runtime);
              m_guestExecuting.store(false, std::memory_order_release);
              m_insideInterrupt = false;
-@@ -426,6 +476,15 @@ void EeScheduler::flushIopCycles() noexcept
+@@ -405,11 +459,22 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
+     flushIopCycles();
+ }
+ 
++namespace
++{
++    void catchUpTimers(PS2Runtime &runtime, uint32_t &interrupts) noexcept
++    {
++        interrupts |= runtime.memory().advanceEeTimers(std::exchange(g_lateTimerCycles, 0u));
++    }
++}
++
+ void EeScheduler::advanceGuestCycles(uint32_t cycles) noexcept
+ {
+     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
+     m_eeCycle += elapsed;
+-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
++    // The timers follow at most a microsecond behind: moving them at every branch cost more than most of the branches.
++    constexpr uint64_t kTimerBatch = 256u;
++    if ((g_lateTimerCycles += elapsed) >= kTimerBatch)
++        catchUpTimers(m_runtime, m_pendingEeTimerInterrupts);
+     m_iopPendingEeCycles += elapsed;
+     if (m_pendingEeTimerInterrupts != 0u)
+     {
+@@ -426,6 +491,15 @@ void EeScheduler::flushIopCycles() noexcept
      const uint64_t pending = m_iopPendingEeCycles;
      m_iopPendingEeCycles = 0u;
      m_runtime.advanceIopEeCycles(pending);
@@ -633,7 +675,7 @@ index bb22474..3211869 100644
  }
  
  bool EeScheduler::isExecutingGuest() const noexcept
-@@ -709,6 +768,17 @@ int EeScheduler::wakeupThread(int id, bool interruptSafe)
+@@ -709,6 +783,17 @@ int EeScheduler::wakeupThread(int id, bool interruptSafe)
      return KE_OK;
  }
  
@@ -651,7 +693,7 @@ index bb22474..3211869 100644
  int EeScheduler::cancelWakeup(int id)
  {
      assertExecutor();
-@@ -828,11 +898,32 @@ int EeScheduler::releaseWait(int id, bool interruptSafe)
+@@ -828,11 +913,32 @@ int EeScheduler::releaseWait(int id, bool interruptSafe)
  }
  
  void EeScheduler::transferIfRequested(bool interruptSafe)
@@ -685,7 +727,7 @@ index bb22474..3211869 100644
      }
      if (m_currentThreadId != 0)
      {
-@@ -844,7 +935,7 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
+@@ -844,7 +950,7 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
      m_rescheduleRequested = false;
      m_timeSliceExpired = false;
      publishSnapshot();
@@ -694,7 +736,7 @@ index bb22474..3211869 100644
  }
  
  int EeScheduler::createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option)
-@@ -1104,8 +1195,13 @@ int EeScheduler::setAlarm(uint16_t ticks,
+@@ -1104,8 +1210,13 @@ int EeScheduler::setAlarm(uint16_t ticks,
      }
      m_alarms.emplace(id, EeAlarm{id, ticks, handler, argument, gp, sp});
      const uint64_t tickCount = ticks == 0u ? 1u : static_cast<uint64_t>(ticks);
@@ -710,7 +752,7 @@ index bb22474..3211869 100644
                    EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
      return id;
  }
-@@ -1136,6 +1232,18 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+@@ -1136,6 +1247,18 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
  }
  
  [[noreturn]] void EeScheduler::invokeCurrent(GuestInvocation invocation)
@@ -729,7 +771,7 @@ index bb22474..3211869 100644
  {
      assertExecutor();
      GuestThread *owner = currentThread();
-@@ -1147,7 +1255,6 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+@@ -1147,7 +1270,6 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
      invocation.sequence = ++m_invocationSequence;
      owner->invocations.push_back(std::move(invocation));
      publishSnapshot();
@@ -737,7 +779,7 @@ index bb22474..3211869 100644
  }
  
  [[noreturn]] void EeScheduler::invokeCurrentSequence(std::vector<GuestInvocation> invocations)
-@@ -1209,6 +1316,15 @@ uint32_t EeScheduler::invocationStackTop()
+@@ -1209,6 +1331,15 @@ uint32_t EeScheduler::invocationStackTop()
      return top;
  }
  
@@ -753,7 +795,7 @@ index bb22474..3211869 100644
  int EeScheduler::addIrqHandler(bool dmac,
                                 uint32_t cause,
                                 uint32_t handler,
-@@ -1236,6 +1352,7 @@ int EeScheduler::addIrqHandler(bool dmac,
+@@ -1236,6 +1367,7 @@ int EeScheduler::addIrqHandler(bool dmac,
                                    sp,
                                    true,
                                    append ? ++tail : --head});
@@ -761,7 +803,7 @@ index bb22474..3211869 100644
      return id;
  }
  
-@@ -1248,6 +1365,7 @@ int EeScheduler::removeIrqHandler(bool dmac, uint32_t cause, int id)
+@@ -1248,6 +1380,7 @@ int EeScheduler::removeIrqHandler(bool dmac, uint32_t cause, int id)
      {
          handlers.erase(it);
      }
@@ -769,7 +811,7 @@ index bb22474..3211869 100644
      return KE_OK;
  }
  
-@@ -1260,6 +1378,7 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
+@@ -1260,6 +1393,7 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
      {
          it->second.enabled = enabled;
      }
@@ -777,7 +819,7 @@ index bb22474..3211869 100644
      return KE_OK;
  }
  
-@@ -1278,6 +1397,7 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
+@@ -1278,6 +1412,7 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
              mask &= ~(1u << cause);
          }
      }
@@ -785,7 +827,7 @@ index bb22474..3211869 100644
      return KE_OK;
  }
  
-@@ -1338,6 +1458,21 @@ uint64_t EeScheduler::currentVSyncTick() const noexcept
+@@ -1338,6 +1473,21 @@ uint64_t EeScheduler::currentVSyncTick() const noexcept
      return m_vsyncTick;
  }
  
@@ -807,7 +849,7 @@ index bb22474..3211869 100644
  uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp)
  {
      assertExecutor();
-@@ -1878,17 +2013,28 @@ void EeScheduler::processDueDeadlines()
+@@ -1878,17 +2028,28 @@ void EeScheduler::processDueDeadlines()
          {
              if (scheduled.event.type == EeEventType::VBlankStart)
              {
@@ -843,7 +885,7 @@ index bb22474..3211869 100644
                                EeEvent{EeEventType::VBlankStart, 0, 0});
              }
              processEvent(scheduled.event);
-@@ -2065,8 +2211,8 @@ void EeScheduler::waitForEvent()
+@@ -2065,8 +2226,8 @@ void EeScheduler::waitForEvent()
      }
      if (hasTimerDeadline)
      {

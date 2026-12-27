@@ -325,7 +325,7 @@ index 9d859db..16fed08 100644
  // Additional VU0 operations
  #define PS2_VSQRT(x) sqrtf(x)
 diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
-index f7274a9..7b7ffde 100644
+index f7274a9..a592707 100644
 --- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
 +++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
 @@ -7,7 +7,6 @@
@@ -357,7 +357,7 @@ index f7274a9..7b7ffde 100644
          };
          Kind kind = Kind::Submit;
 -        GSPrimitiveBatch batch{};
-+        uint32_t primitives = 0; // Submit: how many of m_queuePrimitives, in order
++        std::vector<GSPrimitiveBatch> primitives; // Submit
          GSTex0Reg tex0{};
          GSTexClutReg texclut{};
          GSTransferCommand transfer{};
@@ -435,7 +435,7 @@ index f7274a9..7b7ffde 100644
      void LaunchInFlight(bool tracked, bool inlineBand);
      void RasterizeInFlightBand(uint32_t index);
      void FinishTracked();
-@@ -376,9 +412,17 @@ private:
+@@ -376,9 +412,18 @@ private:
      mutable std::mutex m_queueMutex;
      mutable std::condition_variable m_queueReady;
      mutable std::condition_variable m_queueProgress;
@@ -443,7 +443,8 @@ index f7274a9..7b7ffde 100644
 -    uint64_t m_queueSubmitted = 0;
 -    uint64_t m_queueCompleted = 0;
 +    std::vector<Command> m_queue;
-+    std::vector<GSPrimitiveBatch> m_queuePrimitives;
++    size_t m_queuedPrimitives = 0;                              // in the commands of m_queue
++    std::vector<std::vector<GSPrimitiveBatch>> m_sparePrimitives; // empty, with the room they had grown to
 +    // Primitives not in the queue yet: a crowded scene sends over a million per second, and taking the queue's
 +    // mutex for each one cost the game thread more than building it.
 +    std::vector<GSPrimitiveBatch> m_staged;
@@ -456,7 +457,7 @@ index f7274a9..7b7ffde 100644
      bool m_queueStop = false;
      const GSRegisters *m_displayRegs = nullptr;
      uint64_t m_lastQueuedVSync = 0;
-@@ -387,6 +431,27 @@ private:
+@@ -387,6 +432,28 @@ private:
      std::vector<uint8_t> m_capturedVram;
      GSPresentationRequest m_capturedDisplay{};
      std::vector<uint8_t> m_captureScratch;
@@ -480,11 +481,12 @@ index f7274a9..7b7ffde 100644
 +    bool ShowsFullFrame(const GSPresentationRequest &display) const;
 +    std::unique_ptr<ps2x::HdRecorder> m_hd;
 +    std::shared_ptr<const FullFrame> m_fullFrame;
++    std::array<uint32_t, 2> m_shownFbps{UINT32_MAX, UINT32_MAX}; // the last two buffers the television showed
 +    std::shared_ptr<const FullFrame> m_capturedFullFrame;
      uint32_t m_rasterParticipants = 0;
      // Rebuilds the texture cache's copied page after a parallel draw into the page it holds.
      std::vector<uint8_t> m_pageRebuildScratch;
-@@ -409,10 +474,19 @@ private:
+@@ -409,10 +476,19 @@ private:
          std::vector<RowRange> bands;
          std::vector<uint32_t> order;
          std::bitset<512> kept;

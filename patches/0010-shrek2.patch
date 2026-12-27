@@ -202,10 +202,10 @@ index e0c4f5b..9b47674 100644
      uint64_t GetCurrentVSyncTick(PS2Runtime *runtime);
 diff --git a/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h b/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h
 new file mode 100644
-index 0000000..b69a20c
+index 0000000..db18028
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_hd_renderer.h
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,309 @@
 +#pragma once
 +
 +#include "runtime/gs/gs_types.h"
@@ -270,6 +270,8 @@ index 0000000..b69a20c
 +    void setHdOptions(const HdOptions &options);
 +    HdOptions hdOptions(); // scale 0 as well when the card cannot
 +    void setHdUnavailable();
++    // For a game that starts by drawing pages (256x256, 16 bits) from memory it has reused since, and then covers them.
++    void setHdSkipsLostPages();
 +
 +    struct HdPacket
 +    {
@@ -489,6 +491,8 @@ index 0000000..b69a20c
 +        uint32_t m_good = 0;   // pictures in a row without that
 +        uint32_t m_needed = 25; // of those before the CPU stops, more after each time that did not last
 +        uint32_t m_hold = 0; // pictures until the memory is whole again
++        bool m_finishes = false; // the game says when a picture is complete
++        bool m_finished = false; // and it did since the last blank
 +    };
 +
 +    // Window thread. Draws what is waiting; the result is the last finished picture, or nothing when only the CPU has it.
@@ -755,13 +759,14 @@ index dc83ae6..e749276 100644
      void SetVSyncFlag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 diff --git a/ps2xRuntime/src/lib/game_override_shrek2.cpp b/ps2xRuntime/src/lib/game_override_shrek2.cpp
 new file mode 100644
-index 0000000..71e10f3
+index 0000000..14039da
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/game_override_shrek2.cpp
-@@ -0,0 +1,527 @@
+@@ -0,0 +1,524 @@
 +// Shrek 2 (Europe), SLES_523.82, main program SHREK2.ELF.
 +#include "game_overrides.h"
 +#include "ps2_runtime.h"
++#include "runtime/gs/gs_hd_renderer.h"
 +#include "runtime/ps2_frame_rate.h"
 +#include "runtime/ps2_game_menu_row.h"
 +#include "runtime/ps2_host_settings.h"
@@ -808,9 +813,9 @@ index 0000000..71e10f3
 +    constexpr uint32_t kOwnKey = 0x5E770000u; // not in the game's table of texts, so it shows the text itself
 +    constexpr uint32_t kInk = 0xFFF0BDBFu;
 +    constexpr uint32_t kTextSize = 64u;
-+    constexpr uint32_t kRowHeight = 0x26u, kFirstRow = 0x6Eu;
++    constexpr uint32_t kOptionHeight = 0x26u, kRowHeight = 0x20u, kFirstRow = 0x6Eu;
 +
-+    enum GraphicsRow { Resolution, Shape, Detail, Sharpness, Effects, More, RowCount };
++    enum GraphicsRow { Resolution, Shape, Detail, Frames, Sharpness, Effects, More, RowCount };
 +
 +    // How much of the screen's width the camera gives to things; the television's shape is in the height.
 +    constexpr uint32_t kViewWidth = 0x379948u;
@@ -936,7 +941,7 @@ index 0000000..71e10f3
 +        copyEntries(rdram, own, from + display * kEntrySize, 1u);
 +        write32(rdram, own + 4u * Key, kOwnKey + RowCount);
 +        write32(rdram, own + 4u * Argument, Graphics);
-+        write32(rdram, own + 4u * Top, read32(rdram, own + 4u * Top) + kRowHeight);
++        write32(rdram, own + 4u * Top, read32(rdram, own + 4u * Top) + kOptionHeight);
 +        setText(rdram, own, title, "Gráficos");
 +        // The rest moves down one row, into the room of the game's empty one.
 +        uint32_t entry = own + kEntrySize;
@@ -948,7 +953,7 @@ index 0000000..71e10f3
 +                continue;
 +            copyEntries(rdram, entry, source, 1u);
 +            if (option && top != 0u)
-+                write32(rdram, entry + 4u * Top, top + kRowHeight);
++                write32(rdram, entry + 4u * Top, top + kOptionHeight);
 +            entry += kEntrySize;
 +        }
 +        write32(rdram, kMenus + 4u * menu, to);
@@ -1158,6 +1163,7 @@ index 0000000..71e10f3
 +            case Resolution: ps2x::stepResolution(settings, steps, GetMonitorHeight(GetCurrentMonitor())); break;
 +            case Shape: ps2x::stepSetting(settings.aspect, steps); break;
 +            case Detail: ps2x::stepDetail(settings, steps); break;
++            case Frames: ps2x::stepFps(settings, steps); break;
 +            case Sharpness: ps2x::stepSetting(settings.filter, steps); break;
 +            case Effects: ps2x::stepSetting(settings.effect, steps); break;
 +            default: ps2x::requestSettingsMenu(); break;
@@ -1169,6 +1175,7 @@ index 0000000..71e10f3
 +            "Resolución: " + ps2x::resolutionName(settings),
 +            std::string("Forma: ") + ps2x::settingName(settings.aspect),
 +            "Detalle 3D: " + ps2x::detailName(settings),
++            "FPS: " + ps2x::fpsName(settings),
 +            std::string("Imagen: ") + ps2x::settingName(settings.filter),
 +            std::string("Efectos: ") + ps2x::settingName(settings.effect),
 +            "Mandos y más"};
@@ -1208,13 +1215,6 @@ index 0000000..71e10f3
 +        static std::array<uint64_t, 8> s_times{};
 +        static size_t s_at = 0u;
 +        static uint64_t s_last = 0u, s_sum = 0u;
-+        // PRUEBA
-+        static const char *s_cycle = std::getenv("PS2X_FPS_CYCLE");
-+        if (s_cycle && GetTime() > std::atof(s_cycle))
-+        {
-+            constexpr int kList[] = {0, 30, 60, 120, 140, -1};
-+            ps2x::hostSettings().fps = kList[std::min(5, static_cast<int>((GetTime() - std::atof(s_cycle)) / 9.0))];
-+        }
 +        const int wanted = ps2x::hostSettings().fps;
 +        const int fields = wanted < 0 ? kUnlimitedFields : wanted == 30 ? 60 : wanted;
 +        const uint32_t each = wanted == 0 || wanted == 30 ? 2u : 1u;
@@ -1281,7 +1281,8 @@ index 0000000..71e10f3
 +        replace(runtime, kMenuDecrease, &menuDecrease, g_decrease);
 +        replace(runtime, kEndScene, &endScene, g_endScene);
 +        replace(runtime, kFieldCount, &fieldCount, g_fieldCount);
-+        ps2x::setGameScreen({&applyRows, &updateWidescreen});
++        ps2x::setGameScreen({&applyRows, &updateWidescreen, true});
++        ps2x::setHdSkipsLostPages(); // the book does that while its pages turn
 +    }
 +}
 +
@@ -2146,10 +2147,10 @@ index 0000000..3ed7192
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
 new file mode 100644
-index 0000000..dcaba0a
+index 0000000..adb604e
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_hd_recorder.cpp
-@@ -0,0 +1,1285 @@
+@@ -0,0 +1,1295 @@
 +#include "runtime/gs/gs_hd_renderer.h"
 +
 +#include "runtime/gs/gs_texture_page_cache.h"
@@ -2279,12 +2280,15 @@ index 0000000..dcaba0a
 +        // One number, so that the GS thread never sees half a change.
 +        std::atomic<uint32_t> g_options{0};
 +        std::atomic<bool> g_unavailable{false};
++        std::atomic<bool> g_skipsLostPages{false};
 +    }
 +
 +    void setHdOptions(const HdOptions &options)
 +    {
 +        g_options.store(options.scale | options.anisotropy << 8u | (options.replaceTextures ? 1u << 16u : 0u) | (options.saveTextures ? 1u << 17u : 0u), std::memory_order_relaxed);
 +    }
++
++    void setHdSkipsLostPages() { g_skipsLostPages.store(true, std::memory_order_relaxed); }
 +
 +    void setHdUnavailable() { g_unavailable.store(true, std::memory_order_relaxed); }
 +
@@ -2419,6 +2423,7 @@ index 0000000..dcaba0a
 +            miss("reads back too often", 0u);
 +        }
 +    }
++
 +
 +    bool HdRecorder::outdated(uint32_t block, bool low, bool top) const
 +    {
@@ -3120,6 +3125,9 @@ index 0000000..dcaba0a
 +            }
 +            else
 +            {
++                if (sourceKind == 1u && state.textureWidth == 256u && state.textureHeight == 256u && g_skipsLostPages.load(std::memory_order_relaxed))
++                    if (uint32_t page = 0u; outdatedArea(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, 256u, 256u, page))
++                        return; // still skipped
 +                draw.texture = image(state, vram, paletteVersion);
 +                draw.mips = m_options.anisotropy != 0u && !state.prim.fst && state.prim.type != GS_PRIM_SPRITE;
 +            }
@@ -3298,6 +3306,7 @@ index 0000000..dcaba0a
 +        // A copy of the same size is drawn like anything else: games read the last picture back from it for blurs.
 +        m_shrinkDest = sameSize ? UINT32_MAX : destFbp;
 +        m_lastKnown = false;
++        m_finishes = m_finished = true;
 +        if (m_gaveUp || m_hold != 0u) // the last good picture stays
 +            return;
 +        const uint8_t kind = colorKind(source.psm);
@@ -3388,7 +3397,8 @@ index 0000000..dcaba0a
 +            m_kept = false;
 +            m_gaveUp = false;
 +        }
-+        if (m_hold != 0u && --m_hold == 0u)
++        // More blanks than pictures may go by, and it is the pictures that leave the memory whole.
++        if (m_hold != 0u && (m_finished || !m_finishes) && --m_hold == 0u)
 +        {
 +            wroteAll();
 +            m_unrepeatedAt = m_clock;
@@ -3401,6 +3411,7 @@ index 0000000..dcaba0a
 +            forgetOutdated();
 +        }
 +        m_missed = false;
++        m_finished = false;
 +        if (!m_alone && m_hold == 0u && m_good >= m_needed)
 +        {
 +            m_alone = true;
@@ -3626,10 +3637,10 @@ index 0000000..0e50e17
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/ps2_game_menu_row.cpp b/ps2xRuntime/src/lib/ps2_game_menu_row.cpp
 new file mode 100644
-index 0000000..05526d3
+index 0000000..3cb9868
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_game_menu_row.cpp
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,31 @@
 +#include "runtime/ps2_game_menu_row.h"
 +
 +#include <atomic>
@@ -3638,12 +3649,14 @@ index 0000000..05526d3
 +{
 +    std::atomic<void (*)(const Rectangle &)> g_menuRows{nullptr};
 +    std::atomic<bool (*)(uint8_t *, bool)> g_widescreen{nullptr};
++    std::atomic<bool> g_fps{false};
 +}
 +
 +void ps2x::setGameScreen(const GameScreen &screen)
 +{
 +    g_menuRows.store(screen.menuRows);
 +    g_widescreen.store(screen.widescreen);
++    g_fps.store(screen.framesPerSecond);
 +}
 +
 +void ps2x::drawGameMenuRows(const Rectangle &picture)
@@ -3651,6 +3664,8 @@ index 0000000..05526d3
 +    if (const auto draw = g_menuRows.load())
 +        draw(picture);
 +}
++
++bool ps2x::gameHasFps() { return g_fps.load(); }
 +
 +bool ps2x::updateGameWidescreen(uint8_t *rdram, bool wanted)
 +{
@@ -4146,10 +4161,10 @@ index 0000000..79451cf
 \ No newline at end of file
 diff --git a/ps2xRuntime/src/lib/shrek2_pictures.cpp b/ps2xRuntime/src/lib/shrek2_pictures.cpp
 new file mode 100644
-index 0000000..be0ab33
+index 0000000..8400f32
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/shrek2_pictures.cpp
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,401 @@
 +#include "shrek2_pictures.h"
 +
 +#include "runtime/ps2_host_settings.h"
@@ -4346,6 +4361,38 @@ index 0000000..be0ab33
 +        return picture;
 +    }
 +
++    // A strip of film as it passes over the castle: the more pictures, the smaller the step from one to the next.
++    Canvas framesPicture(const std::filesystem::path &disc, int fps)
++    {
++        const Canvas &left = album(disc, "51_L"), &right = album(disc, "51_R"), &paper = album(disc, "PAGER");
++        if (left.width != 256 || right.width != 256 || paper.width == 0)
++            return {};
++        Canvas castle(358, 143);
++        paste(castle, cut(left, 76, 30, 180, 143), 0, 0);
++        paste(castle, cut(right, 0, 30, 178, 143), 180, 0);
++        Canvas picture = shrink(cut(paper, 40, 40, 160, 160), kInside, kInside);
++        constexpr int kStrips = 2, kStripHeight = 66, kHole = 5;
++        const int across = fps == 0 ? 1 : fps <= 30 ? 2 : 4, frames = across * kStrips, width = (kInside - 4) / across - 4;
++        const Shade film{0x2A, 0x1C, 0x14}, hole{0xE6, 0xCC, 0x94};
++        for (int strip = 0; strip < kStrips; ++strip)
++        {
++            const int top = 9 + strip * (kStripHeight + 10);
++            paste(picture, Canvas(kInside, kStripHeight, film), 0, top);
++            for (int x = 4; x + kHole <= kInside; x += 12)
++            {
++                paste(picture, Canvas(kHole, kHole, hole), x, top + 3);
++                paste(picture, Canvas(kHole, kHole, hole), x, top + kStripHeight - 3 - kHole);
++            }
++            const int height = kStripHeight - 22;
++            for (int i = 0; i < across; ++i)
++            {
++                const int seen = std::min(200, 143 * width / height), from = (358 - seen) * (strip * across + i) / (frames - 1);
++                paste(picture, shrink(cut(castle, from, (143 - seen * height / width) / 2, seen, seen * height / width), width, height), 4 + i * (width + 4), top + 11);
++            }
++        }
++        return picture;
++    }
++
 +    // What the console draws on the left, what is chosen on the right.
 +    Canvas detailPicture(const Canvas &shrek, int detail)
 +    {
@@ -4485,6 +4532,7 @@ index 0000000..be0ab33
 +        case Photo::Resolution: return resolutionDot(settings);
 +        case Photo::Shape: return static_cast<int>(settings.aspect);
 +        case Photo::Detail: return detailDot(settings.detail);
++        case Photo::Frames: return settings.fps == 0 ? 0 : settings.fps == 30 ? 1 : 2;
 +        case Photo::Sharpness: return static_cast<int>(settings.filter);
 +        case Photo::Effects: return static_cast<int>(settings.effect);
 +        default: return 0;
@@ -4496,7 +4544,7 @@ index 0000000..be0ab33
 +std::vector<uint8_t> shrek2::makePhoto(Photo photo, const ps2x::HostSettings &settings, const std::filesystem::path &disc)
 +{
 +    using namespace pictures;
-+    static const char *const kNames[] = {"1_0_1", "1_0_1", "3_5_1", "4_2_1", "15_3_1", "4_0_1"};
++    static const char *const kNames[] = {"1_0_1", "1_0_1", "3_5_1", "1_0_1", "4_2_1", "15_3_1", "4_0_1"};
 +    Canvas page = album(disc, kNames[static_cast<int>(photo)]);
 +    if (page.width != static_cast<int>(kPhotoSide) || page.height != static_cast<int>(kPhotoSide))
 +        return {};
@@ -4506,6 +4554,7 @@ index 0000000..be0ab33
 +    case Photo::Resolution: picture = coarse(picture, resolutionDot(settings), kBlocks); break;
 +    case Photo::Shape: picture = shapePicture(disc, settings.aspect); break;
 +    case Photo::Detail: picture = detailPicture(picture, settings.detail); break;
++    case Photo::Frames: picture = framesPicture(disc, settings.fps); break;
 +    case Photo::Sharpness:
 +        picture = coarse(picture, 7, settings.filter == ps2x::Filter::Smooth ? kBlend : settings.filter == ps2x::Filter::Sharp ? kSharp : kBlocks);
 +        break;
@@ -4519,7 +4568,7 @@ index 0000000..be0ab33
 +}
 diff --git a/ps2xRuntime/src/lib/shrek2_pictures.h b/ps2xRuntime/src/lib/shrek2_pictures.h
 new file mode 100644
-index 0000000..9f57691
+index 0000000..e069f59
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/shrek2_pictures.h
 @@ -0,0 +1,27 @@
@@ -4539,7 +4588,7 @@ index 0000000..9f57691
 +// game's album, changed to show what each setting does.
 +namespace shrek2
 +{
-+    enum class Photo { Resolution, Shape, Detail, Sharpness, Effects, More };
++    enum class Photo { Resolution, Shape, Detail, Frames, Sharpness, Effects, More };
 +    constexpr uint32_t kPhotoSide = 192u;
 +    constexpr uint32_t kPhotoBytes = 256u * 4u + kPhotoSide * kPhotoSide; // colours, then one byte per dot
 +
