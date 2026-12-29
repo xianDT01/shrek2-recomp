@@ -12,3 +12,6 @@ La base (runtime, parches y scripts) viene del port de MotoGP 3. El estado y los
 4. `scripts\recompile-vu1.ps1`: traduce los microprogramas de la VU1.
 5. `scripts\build-game.ps1`: compila el juego.
 6. `Jugar.cmd`: abre el juego (`scripts\run-game.ps1` sirve para las pruebas).
+
+## Licencia
+GPLv3, la misma que PS2Recomp, porque los parches modifican su código. Ver [LICENSE](LICENSE).
